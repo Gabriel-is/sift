@@ -23,7 +23,9 @@ use crate::thumbs::Thumbs;
 mod folders;
 pub use folders::shows_face;
 mod menubar;
+mod searchbox;
 mod tags;
+mod treemap;
 pub use tags::LabelQuery;
 
 pub enum Action {
@@ -67,11 +69,19 @@ pub enum Action {
     TagFiles { paths: Vec<PathBuf>, tag: i64 },
     Untag { paths: Vec<PathBuf>, tag: i64 },
     Toast(String),
+    /// The tree map of a folder.
+    TreeMap(PathBuf),
+    /// Every file below a folder, in one flat list (a new tab).
+    Subtree(PathBuf),
+    /// Estimate how much these would shrink compressed (a small window).
+    Compress(Vec<PathBuf>),
 }
 
 pub enum Confirm {
     DeleteForever(Vec<PathBuf>),
     EmptyBin,
+    /// Recycle from the tree map: (paths, bytes).
+    Recycle(Vec<PathBuf>, u64),
 }
 
 pub struct InfoCard {
@@ -149,6 +159,14 @@ pub struct App {
     /// Folder summaries for faces, peeks, columns and insights (folderinfo.rs).
     pub folders: crate::folderinfo::FolderInfo,
     pub fui: folders::FolderUi,
+    /// The search box (app/searchbox.rs).
+    pub sui: searchbox::SearchUi,
+    /// The tree map (app/treemap.rs).
+    pub tm: treemap::TreeMapUi,
+    /// Compression estimates this session, by what was estimated.
+    pub estimates: HashMap<Vec<PathBuf>, Arc<crate::compress::Job>>,
+    /// The estimate shown in the small window (right-click → Compression estimate).
+    pub est_window: Option<Vec<PathBuf>>,
 }
 
 impl App {
@@ -265,6 +283,10 @@ impl App {
                 crate::folderinfo::FolderInfo::new(Arc::new(move || c.request_repaint()))
             },
             fui: Default::default(),
+            sui: Default::default(),
+            tm: Default::default(),
+            estimates: HashMap::new(),
+            est_window: None,
         };
         // What the last update did (the helper leaves a note).
         if let Some(o) = crate::update::take_outcome() {
@@ -549,6 +571,10 @@ impl App {
                     MenuOutcome::Delete => self.apply(Action::Recycle(paths), ctx),
                     MenuOutcome::AskClaude => self.apply(Action::AskClaude(paths), ctx),
                     MenuOutcome::Tags => self.apply(Action::TagPicker { paths, pos: None }, ctx),
+                    MenuOutcome::TreeMap => self.apply(Action::TreeMap(paths[0].clone()), ctx),
+                    MenuOutcome::Subtree => self.apply(Action::Subtree(paths[0].clone()), ctx),
+                    MenuOutcome::Analyze => self.apply(Action::Analyze(paths[0].clone()), ctx),
+                    MenuOutcome::Compress => self.apply(Action::Compress(paths), ctx),
                     MenuOutcome::Done(_) | MenuOutcome::Cancelled => {}
                     MenuOutcome::Unsupported => self.fallback = Some((paths, ctx.pointer_latest_pos().unwrap_or_default())),
                 }
@@ -765,6 +791,22 @@ impl App {
                     self.toast(e);
                 }
             }
+            Action::TreeMap(p) => {
+                self.tm.open(p);
+                self.tab().view = TabView::TreeMap;
+            }
+            Action::Subtree(p) => {
+                let mut t = Tab::new(Location::Folder(p));
+                t.start_subtree(ctx);
+                self.tabs.push(t);
+                self.active = self.tabs.len() - 1;
+            }
+            Action::Compress(paths) => {
+                if !paths.is_empty() {
+                    self.estimate(&paths);
+                    self.est_window = Some(paths);
+                }
+            }
             Action::ShowFiles { title, paths } => {
                 let mut t = Tab::new(Location::Computer);
                 t.show_list(title, paths.iter().filter_map(|p| entries::Entry::from_path(p).ok()).collect());
@@ -959,7 +1001,7 @@ impl App {
                 let bg = if active { th.bg } else if resp.hovered() { th.hover } else { Color32::TRANSPARENT };
                 ui.painter().rect_filled(rect, CornerRadius { nw: 8, ne: 8, sw: 0, se: 0 }, bg);
                 let ir = egui::Rect::from_min_size(rect.min + vec2(10.0, 8.0), vec2(14.0, 14.0));
-                if t.view == TabView::Space {
+                if t.view != TabView::Files {
                     icons::paint(ui.painter(), ir, Icon::Pie, th.accent);
                 } else {
                     icons::folder(ui.painter(), ir, th.folder);
@@ -1020,11 +1062,11 @@ impl App {
                 self.drives = shell::drives();
             }
             ui.add_space(8.0);
-            let right_w = 590.0;
+            let right_w = 620.0;
             let addr_w = (ui.available_width() - right_w).max(200.0);
             self.address_bar(ui, ctx, addr_w);
             ui.add_space(8.0);
-            self.search_box(ui, ctx, 210.0);
+            self.search_box(ui, ctx, 240.0);
             ui.add_space(6.0);
             let v = self.settings.view;
             if icons::button(ui, Icon::Grid, 30.0, v == ViewMode::Grid, true, "Thumbnails").clicked() {
@@ -1206,70 +1248,6 @@ impl App {
         if let Some(t) = pick {
             self.set_theme(t, ctx);
         }
-    }
-
-    fn search_box(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, width: f32) {
-        let th = self.theme;
-        let hint = format!("Search {}", truncate(&self.tab_ref().loc.title(), 18));
-        let hidden = self.settings.show_hidden;
-        let focus = std::mem::take(&mut self.focus_search);
-        let roots: Vec<PathBuf> = self.drives.iter().map(|d| d.mount.clone()).collect();
-        let now = self.now;
-        let tab = &mut self.tabs[self.active];
-        let lib = tab.search.as_ref().is_some_and(|s| s.library.is_some());
-        let pc = tab.loc == Location::Computer && !lib;
-        let mut text = tab.filter.clone();
-        let resp = ui.add_sized(vec2(width, 30.0), egui::TextEdit::singleline(&mut text).hint_text(hint).margin(egui::Margin { left: 10, right: 28, top: 6, bottom: 6 }));
-        icons::paint(ui.painter(), egui::Rect::from_center_size(resp.rect.right_center() - vec2(16.0, 0.0), vec2(14.0, 14.0)), Icon::Search, th.text_faint);
-        if focus {
-            resp.request_focus();
-        }
-        // On This PC, start listing every drive as soon as the box is used,
-        // so the first search is quick too.
-        if pc && (resp.gained_focus() || focus) {
-            crate::search::warm(&roots);
-        }
-        if resp.changed() {
-            tab.filter = text.clone();
-            if lib {
-                // A library filters what it found, like a folder.
-            } else if text.trim().is_empty() {
-                self.search_due = None;
-                if tab.search.is_some() {
-                    tab.reload(ctx);
-                }
-            } else if pc || tab.search.is_some() {
-                // This PC (and a search already showing) searches as you type.
-                self.search_due = Some(now + 0.18);
-                ctx.request_repaint_after(std::time::Duration::from_millis(200));
-            }
-            tab.refilter(hidden);
-        }
-        // Enter searches subfolders too.
-        if !lib && resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) && !text.trim().is_empty() {
-            self.search_due = None;
-            tab.start_search(text.trim().to_string(), ctx, &roots);
-        }
-        if resp.has_focus() && ui.input(|i| i.key_pressed(Key::Escape)) {
-            tab.filter.clear();
-            self.search_due = None;
-            if tab.search.is_some() && !lib {
-                tab.reload(ctx);
-            }
-            tab.refilter(hidden);
-        }
-        if let Some(t) = self.search_due {
-            if now >= t {
-                self.search_due = None;
-                let q = tab.filter.trim().to_string();
-                if !q.is_empty() {
-                    tab.start_search(q, ctx, &roots);
-                }
-            } else {
-                ctx.request_repaint_after(std::time::Duration::from_millis(30));
-            }
-        }
-        resp.on_hover_text(if pc { "Searches every drive as you type." } else { "Filters this folder as you type. Press Enter to search subfolders too." });
     }
 
     fn sidebar(&mut self, ui: &mut egui::Ui) {
@@ -1664,6 +1642,18 @@ impl App {
                     },
                 ),
                 Confirm::EmptyBin => ("Empty the Recycle Bin?".to_string(), "Everything in it will be deleted for good.".to_string()),
+                Confirm::Recycle(p, bytes) => (
+                    "Move to the Recycle Bin?".to_string(),
+                    format!(
+                        "{} ({}) will go to the Recycle Bin. You can undo this, or restore it from the bin.",
+                        if p.len() == 1 { format!("\"{}\"", p[0].file_name().map(|n| n.to_string_lossy()).unwrap_or_default()) } else { format!("{} items", p.len()) },
+                        human_size(*bytes)
+                    ),
+                ),
+            };
+            let (go_label, go_fill) = match c {
+                Confirm::Recycle(..) => ("Recycle", th.accent),
+                _ => ("Delete", th.danger),
             };
             modal(ctx, &th, "confirm", |ui| {
                 ui.heading(title);
@@ -1671,7 +1661,7 @@ impl App {
                 ui.label(body);
                 ui.add_space(10.0);
                 ui.horizontal(|ui| {
-                    if ui.add(egui::Button::new(RichText::new("Delete").color(Color32::WHITE)).fill(th.danger)).clicked() {
+                    if ui.add(egui::Button::new(RichText::new(go_label).color(Color32::WHITE)).fill(go_fill)).clicked() {
                         go = true;
                     }
                     if ui.button("Cancel").clicked() || ui.input(|i| i.key_pressed(Key::Escape)) {
@@ -1684,6 +1674,10 @@ impl App {
                     Some(Confirm::DeleteForever(p)) => {
                         self.hover_stop_if_in(&p);
                         self.jobs.push(fileops::start(OpKind::Delete, p, None));
+                    }
+                    Some(Confirm::Recycle(p, _)) => {
+                        self.tm.forget(&p, &mut self.space);
+                        self.apply(Action::Recycle(p), ctx);
                     }
                     Some(Confirm::EmptyBin) => match fileops::empty_recycle_bin() {
                         Ok(()) => {
@@ -1848,14 +1842,15 @@ impl eframe::App for App {
             p.stop();
         }
         egui::CentralPanel::default().frame(egui::Frame::new().fill(th.bg).inner_margin(egui::Margin { left: 10, right: 4, top: 4, bottom: 0 })).show(ctx, |ui| {
-            if files_view {
-                self.files_view(ui, ctx);
-            } else {
-                self.space_view(ui, ctx);
+            match self.tab_ref().view {
+                TabView::Files => self.files_view(ui, ctx),
+                TabView::Space => self.space_view(ui, ctx),
+                TabView::TreeMap => self.tree_map_view(ui, ctx),
             }
         });
         self.folder_peek(ctx);
         self.decks_window(ctx);
+        self.estimate_window(ctx);
         self.info_card(ctx);
         self.fallback_menu(ctx);
         self.tag_picker(ctx);

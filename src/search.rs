@@ -430,4 +430,45 @@ mod tests {
         assert_eq!(r[0].path, d.join("a/b/c/Needle one.txt"));
         let _ = std::fs::remove_dir_all(&d);
     }
+
+    fn collect_with(m: Matcher, scope: Option<PathBuf>, roots: &[PathBuf]) -> Vec<String> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let p = start_with(m, scope, roots, tx, Arc::new(AtomicBool::new(false)), egui::Context::default());
+        let t = Instant::now();
+        while !p.done.load(Ordering::Acquire) && t.elapsed() < Duration::from_secs(20) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let mut v: Vec<String> = rx.try_iter().flatten().map(|e| e.name).collect();
+        v.sort();
+        v
+    }
+
+    #[test]
+    fn filter_tokens_subtree_and_labels() {
+        let d = std::env::temp_dir().join(format!("trees-search-tokens-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("Shows/Season 2")).unwrap();
+        std::fs::create_dir_all(d.join("Photos")).unwrap();
+        std::fs::write(d.join("Shows/Season 2/ep1.mkv"), vec![0u8; 3000]).unwrap();
+        std::fs::write(d.join("Shows/Season 2/ep1 sample.mkv"), vec![0u8; 10]).unwrap();
+        std::fs::write(d.join("Shows/notes.txt"), "x").unwrap();
+        std::fs::write(d.join("Photos/beach.jpg"), vec![0u8; 500]).unwrap();
+        std::fs::write(d.join("ep2.mkv"), vec![0u8; 2000]).unwrap();
+        let scope = Some(d.clone());
+        assert_eq!(collect_with(Matcher::new("type:video -sample"), scope.clone(), &[]), ["ep1.mkv", "ep2.mkv"]);
+        assert_eq!(collect_with(Matcher::new("size:>1kb"), scope.clone(), &[]), ["ep1.mkv", "ep2.mkv"]);
+        assert_eq!(collect_with(Matcher::new("in:season ext:mkv"), scope.clone(), &[]), ["ep1 sample.mkv", "ep1.mkv"]);
+        assert_eq!(collect_with(Matcher::new("\"ep1 sample\""), scope.clone(), &[]), ["ep1 sample.mkv"]);
+        // Folders match names too, unless a file-only filter is used.
+        assert_eq!(collect_with(Matcher::new("photos"), scope.clone(), &[]), ["Photos"]);
+        assert!(collect_with(Matcher::new("photos size:>0"), scope.clone(), &[]).is_empty());
+        // Every file below (the whole subtree), no folders.
+        assert_eq!(collect_with(Matcher::all_files(), scope.clone(), &[]).len(), 5);
+        // Tags: only files in the set, or below a tagged folder.
+        let set: LabelSet = Arc::new([d.join("Photos")].into_iter().collect());
+        assert_eq!(collect_with(Matcher::new("tag:trip").with_labels(vec![set]), scope.clone(), &[]), ["Photos", "beach.jpg"]);
+        let none: LabelSet = Arc::new(Default::default());
+        assert!(collect_with(Matcher::new("fav").with_labels(vec![none]), scope, &[]).is_empty());
+        let _ = std::fs::remove_dir_all(&d);
+    }
 }

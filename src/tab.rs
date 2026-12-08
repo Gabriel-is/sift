@@ -37,6 +37,8 @@ impl Location {
 pub enum TabView {
     Files,
     Space,
+    /// The tree map of a folder (app/treemap.rs).
+    TreeMap,
 }
 
 /// A search through subfolders, running on its own thread.
@@ -50,6 +52,12 @@ pub struct Search {
     pub capped: Arc<AtomicBool>,
     /// A library (every video on the PC...) rather than a typed search.
     pub library: Option<entries::Kind>,
+    /// A plain list the box filters like a folder (a library, or every
+    /// file below a folder) rather than results of what was typed.
+    pub listing: bool,
+    /// The folder a typed search started from: results come grouped,
+    /// this folder first, then deeper folders, then everywhere else.
+    pub origin: Option<PathBuf>,
 }
 
 impl Drop for Search {
@@ -258,6 +266,10 @@ impl Tab {
             }
             if got {
                 entries::sort_entries(&mut self.entries, sort);
+                if let Some(o) = &s.origin {
+                    // A stable sort keeps the chosen order inside each group.
+                    self.entries.sort_by_key(|e| group_rank(&e.path, o));
+                }
                 self.refilter(show_hidden);
                 changed = true;
             }
@@ -277,14 +289,23 @@ impl Tab {
     }
 
     pub fn refilter(&mut self, show_hidden: bool) {
-        // A typed search already matched names; a library is filtered by the box like a folder.
-        let typed = self.search.as_ref().is_some_and(|s| s.library.is_none());
+        // A typed search already matched; a library or a folder is filtered
+        // by the box (filter tokens included, tags aside).
+        let typed = self.search.as_ref().is_some_and(|s| !s.listing);
         let under = self.lib_folder.clone();
+        let q = (!typed && !self.filter.trim().is_empty()).then(|| crate::query::Query::parse(&self.filter, crate::folderinfo::now_secs()));
+        let q = q.filter(|q| !q.is_empty());
         self.visible = (0..self.entries.len())
             .filter(|&i| {
                 let e = &self.entries[i];
                 (show_hidden || !e.hidden)
-                    && (typed || self.filter.is_empty() || entries::matches_filter(&e.name, &self.filter))
+                    && q.as_ref().is_none_or(|q| q.matches_here(&crate::query::Facts {
+                        name: &e.name,
+                        rel_dir: Path::new(""),
+                        size: if e.is_dir { 0 } else { e.size },
+                        modified: e.modified.and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs() as i64),
+                        is_dir: e.is_dir,
+                    }))
                     && under.as_ref().is_none_or(|u| e.path.starts_with(u))
             })
             .collect();
@@ -322,12 +343,12 @@ impl Tab {
     }
 
     pub fn can_go_back(&self) -> bool {
-        !self.back.is_empty() || self.view == TabView::Space
+        !self.back.is_empty() || self.view != TabView::Files
     }
 
     pub fn go_back(&mut self, ctx: &egui::Context) {
-        // Back from the space screens is the folder you came from.
-        if self.view == TabView::Space {
+        // Back from the space screens (or the tree map) is the folder you came from.
+        if self.view != TabView::Files {
             self.view = TabView::Files;
             return;
         }
@@ -496,25 +517,46 @@ impl Tab {
             took_ms: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             capped: Arc::new(AtomicBool::new(false)),
             library: None,
+            listing: false,
+            origin: None,
         });
     }
 
     /// Search this folder and everything below it, or every drive (`roots`)
-    /// on This PC. See `search.rs`.
-    pub fn start_search(&mut self, query: String, ctx: &egui::Context, roots: &[PathBuf]) {
-        let scope = self.loc.folder().map(Path::to_path_buf);
+    /// on This PC or with `everywhere`. See `search.rs` and `query.rs`.
+    pub fn start_search(&mut self, query: String, m: crate::search::Matcher, everywhere: bool, ctx: &egui::Context, roots: &[PathBuf]) {
+        let here = self.loc.folder().map(Path::to_path_buf);
+        let scope = if everywhere { None } else { here.clone() };
         if scope.is_none() && roots.is_empty() {
             return;
         }
         let (tx, rx) = channel();
         let cancel = Arc::new(AtomicBool::new(false));
-        let p = crate::search::start(&query, scope, roots, tx, cancel.clone(), ctx.clone());
+        let p = crate::search::start_with(m, scope, roots, tx, cancel.clone(), ctx.clone());
         self.entries.clear();
         self.visible.clear();
         self.selected.clear();
         self.focus = None;
         self.error = None;
-        self.search = Some(Search { query, rx, cancel, done: p.done, scanned: p.scanned, took_ms: p.took_ms, capped: p.capped, library: None });
+        self.search = Some(Search { query, rx, cancel, done: p.done, scanned: p.scanned, took_ms: p.took_ms, capped: p.capped, library: None, listing: false, origin: here });
+    }
+
+    /// Every file below this tab's folder in one flat list, which the box
+    /// filters and the columns sort like a folder ("Open whole subtree").
+    pub fn start_subtree(&mut self, ctx: &egui::Context) {
+        let Some(dir) = self.loc.folder().map(Path::to_path_buf) else { return };
+        let (tx, rx) = channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let p = crate::search::start_with(crate::search::Matcher::all_files(), Some(dir.clone()), &[], tx, cancel.clone(), ctx.clone());
+        self.entries.clear();
+        self.visible.clear();
+        self.selected.clear();
+        self.focus = None;
+        self.error = None;
+        self.filter.clear();
+        self.lib_folder = None;
+        let title = format!("Everything in {}", self.loc.title());
+        self.search = Some(Search { query: title, rx, cancel, done: p.done, scanned: p.scanned, took_ms: p.took_ms, capped: p.capped, library: None, listing: true, origin: None });
     }
 
     /// Every file of `kind` on every drive (`roots`), as a list you can
@@ -531,7 +573,17 @@ impl Tab {
         self.error = None;
         self.filter.clear();
         self.lib_folder = None;
-        self.search = Some(Search { query: title.to_string(), rx, cancel, done: p.done, scanned: p.scanned, took_ms: p.took_ms, capped: p.capped, library: Some(kind) });
+        self.search = Some(Search { query: title.to_string(), rx, cancel, done: p.done, scanned: p.scanned, took_ms: p.took_ms, capped: p.capped, library: Some(kind), listing: true, origin: None });
+    }
+}
+
+/// Where a search result sits from the folder the search started in:
+/// 0 directly inside, 1 deeper, 2 somewhere else.
+pub fn group_rank(path: &Path, origin: &Path) -> u8 {
+    match path.parent() {
+        Some(p) if p == origin => 0,
+        _ if path.starts_with(origin) => 1,
+        _ => 2,
     }
 }
 
@@ -643,6 +695,21 @@ mod tests {
         t.filter = "al".into();
         t.refilter(true);
         assert_eq!(t.visible.len(), 1);
+    }
+
+    #[test]
+    fn filter_tokens_filter_a_listing_and_results_group() {
+        let mut t = tab_with(&["alpha.mkv", "beta.txt", "gamma"]);
+        t.filter = "type:video".into();
+        t.refilter(true);
+        assert_eq!(t.visible.len(), 1);
+        t.filter = "-alpha".into();
+        t.refilter(true);
+        assert_eq!(t.visible.len(), 3, "a lone -word filters nothing");
+        let o = Path::new("/home/me");
+        assert_eq!(group_rank(Path::new("/home/me/a.txt"), o), 0);
+        assert_eq!(group_rank(Path::new("/home/me/x/a.txt"), o), 1);
+        assert_eq!(group_rank(Path::new("/srv/a.txt"), o), 2);
     }
 
     #[test]

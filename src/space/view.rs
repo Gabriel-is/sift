@@ -187,7 +187,7 @@ impl SpaceState {
     }
 
     /// Forget a recycled path everywhere on these screens.
-    fn removed(&mut self, p: &Path) {
+    pub fn removed(&mut self, p: &Path) {
         self.gone.insert(p.to_path_buf());
         if let Some(r) = &mut self.result {
             if let Ok(rel) = p.strip_prefix(&r.root) {

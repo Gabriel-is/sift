@@ -24,6 +24,12 @@ pub enum MenuOutcome {
     AskClaude,
     /// trees' "Tags…" item: open the tag picker.
     Tags,
+    /// trees' folder items: Tree map, Open whole subtree, Analyze.
+    TreeMap,
+    Subtree,
+    Analyze,
+    /// trees' "Compression estimate" item.
+    Compress,
     /// No native menu here; show trees' own.
     Unsupported,
 }
@@ -452,8 +458,21 @@ mod win {
             // trees' own items go first, above the shell's.
             const ASK_CLAUDE: u32 = 0x8001;
             const TAGS: u32 = 0x8002;
+            const TREE_MAP: u32 = 0x8003;
+            const SUBTREE: u32 = 0x8004;
+            const ANALYZE: u32 = 0x8005;
+            const COMPRESS: u32 = 0x8006;
             if background.is_none() {
                 use windows::Win32::UI::WindowsAndMessaging::{InsertMenuW, MF_BYPOSITION, MF_SEPARATOR, MF_STRING};
+                // Inserted at the top one by one, so last first.
+                let one_folder = paths.len() == 1 && paths[0].is_dir();
+                let _ = InsertMenuW(menu, 0, MF_BYPOSITION | MF_SEPARATOR, 0, PCWSTR::null());
+                let _ = InsertMenuW(menu, 0, MF_BYPOSITION | MF_STRING, COMPRESS as usize, windows::core::w!("Compression estimate"));
+                if one_folder {
+                    let _ = InsertMenuW(menu, 0, MF_BYPOSITION | MF_STRING, ANALYZE as usize, windows::core::w!("Analyze (what's using space)"));
+                    let _ = InsertMenuW(menu, 0, MF_BYPOSITION | MF_STRING, SUBTREE as usize, windows::core::w!("Open whole subtree"));
+                    let _ = InsertMenuW(menu, 0, MF_BYPOSITION | MF_STRING, TREE_MAP as usize, windows::core::w!("Tree map"));
+                }
                 let _ = InsertMenuW(menu, 0, MF_BYPOSITION | MF_SEPARATOR, 0, PCWSTR::null());
                 let _ = InsertMenuW(menu, 0, MF_BYPOSITION | MF_STRING, TAGS as usize, windows::core::w!("Tags…"));
                 let _ = InsertMenuW(menu, 0, MF_BYPOSITION | MF_STRING, ASK_CLAUDE as usize, windows::core::w!("Ask Claude about this"));
@@ -472,6 +491,14 @@ mod win {
                 MenuOutcome::AskClaude
             } else if cmd == TAGS {
                 MenuOutcome::Tags
+            } else if cmd == TREE_MAP {
+                MenuOutcome::TreeMap
+            } else if cmd == SUBTREE {
+                MenuOutcome::Subtree
+            } else if cmd == ANALYZE {
+                MenuOutcome::Analyze
+            } else if cmd == COMPRESS {
+                MenuOutcome::Compress
             } else if cmd >= FIRST {
                 let id = cmd - FIRST;
                 let verb = verb_of(&cm, id);

@@ -574,9 +574,23 @@ impl App {
             }
         });
 
+        // Compression estimate (started by a click: it reads file contents).
+        let key = vec![dir.clone()];
+        let est = self.estimates.get(&key).and_then(|j| j.result());
+        let copy = est.as_ref().map(|e| (e.to_text(), serde_json::to_string_pretty(&e.to_json()).unwrap_or_default()));
+        self.insight_card(ui, "Compression estimate", copy, |app, ui| {
+            app.estimate_body(ui, &key, false);
+        });
+
         // Quick actions.
         ui.add_space(4.0);
         ui.horizontal_wrapped(|ui| {
+            if ui.button("Tree map").on_hover_text("This folder as a map of blocks, by size or count").clicked() {
+                self.actions.push(Action::TreeMap(dir.clone()));
+            }
+            if ui.button("Open whole subtree").on_hover_text("Every file below this folder in one list").clicked() {
+                self.actions.push(Action::Subtree(dir.clone()));
+            }
             if ui.button("What's using space").clicked() {
                 self.actions.push(Action::Analyze(dir.clone()));
             }

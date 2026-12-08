@@ -40,9 +40,14 @@ impl App {
         }
         if tab.visible.is_empty() && tab.search.as_ref().is_none_or(|s| s.done.load(std::sync::atomic::Ordering::Relaxed)) {
             let (title, body) = if tab.search.is_some() {
-                ("No results", if tab.loc == Location::Computer { "Nothing on this PC matches.".to_string() } else { "Nothing below this folder matches.".to_string() })
+                {
+                let s = tab.search.as_ref().unwrap();
+                let everywhere = tab.loc == Location::Computer || (s.origin.is_some() && !s.listing && self.sui.everywhere);
+                let base = if s.listing { "Nothing here.".to_string() } else if everywhere { "Nothing on this PC matches.".to_string() } else { "Nothing below this folder matches. The folder button in the search box searches every drive.".to_string() };
+                ("No results", base)
+            }
             } else if !tab.filter.is_empty() {
-                ("No matches", format!("Nothing here matches \"{}\". Press Enter to search subfolders too.", tab.filter))
+                ("No matches", format!("Nothing here matches \"{}\".", tab.filter))
             } else {
                 ("This folder is empty", String::new())
             };
@@ -60,7 +65,7 @@ impl App {
             centered_note(ui, &th, title, &body);
             return;
         }
-        if self.tab_ref().search.as_ref().is_some_and(|s| s.library.is_some()) {
+        if self.tab_ref().search.as_ref().is_some_and(|s| s.listing) {
             self.library_bar(ui);
         }
         match self.settings.view {
@@ -275,7 +280,8 @@ impl App {
                     let b = egui::Button::new(RichText::new(text).color(if on { Color32::WHITE } else { th.text }).size(12.5)).fill(if on { th.accent } else { th.card }).corner_radius(12.0);
                     ui.add(b).on_hover_text(tip).clicked()
                 };
-                if chip(ui, under.is_none(), "Everywhere".into(), "Every one on this PC".into()) {
+                let (all, all_tip) = if tab.search.as_ref().is_some_and(|s| s.library.is_some()) { ("Everywhere", "Every one on this PC") } else { ("All of it", "Every file below this folder") };
+                if chip(ui, under.is_none(), all.into(), all_tip.into()) {
                     pick = Some(None);
                 }
                 for (p, n, b) in &folders {
@@ -1122,7 +1128,15 @@ impl App {
                     item(ui, "Open", "Enter", Some(Action::Open(first.clone())));
                     item(ui, "Ask Claude about this", "", Some(Action::AskClaude(paths.clone())));
                     item(ui, "Tags…", "", Some(Action::TagPicker { paths: paths.clone(), pos: None }));
+                    if first.is_dir() && paths.len() == 1 {
+                        ui.separator();
+                        item(ui, "Tree map", "", Some(Action::TreeMap(first.clone())));
+                        item(ui, "Open whole subtree", "", Some(Action::Subtree(first.clone())));
+                        item(ui, "Analyze (what's using space)", "", Some(Action::Analyze(first.clone())));
+                    }
+                    item(ui, "Compression estimate", "", Some(Action::Compress(paths.clone())));
                     if first.is_dir() {
+                        ui.separator();
                         item(ui, "Open in new tab", "", Some(Action::OpenNewTab(first.clone())));
                         item(ui, "Open terminal here", "", Some(Action::Terminal(first.clone())));
                         item(ui, "Pin to sidebar", "", Some(Action::Pin(first.clone())));

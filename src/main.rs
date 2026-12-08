@@ -29,6 +29,7 @@ mod shell;
 mod space;
 mod surface;
 mod tab;
+mod treemap;
 mod update;
 mod theme;
 mod thumbs;
