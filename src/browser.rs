@@ -60,6 +60,9 @@ impl App {
             centered_note(ui, &th, title, &body);
             return;
         }
+        if self.tab_ref().search.as_ref().is_some_and(|s| s.library.is_some()) {
+            self.library_bar(ui);
+        }
         match self.settings.view {
             ViewMode::Grid => self.grid_view(ui, ctx),
             ViewMode::Details => self.details_view(ui, ctx),
@@ -248,6 +251,47 @@ impl App {
     }
 
     // ------------------------------------------------------------ grid
+
+    /// A library's header: how much there is, and the folders holding most
+    /// of it as chips that narrow the list (the folder structure as a filter).
+    fn library_bar(&mut self, ui: &mut egui::Ui) {
+        let th = self.theme;
+        let hidden = self.settings.show_hidden;
+        let folders = self.tabs[self.active].library_folders(14);
+        let tab = &self.tabs[self.active];
+        let bytes: u64 = tab.visible.iter().filter_map(|&i| tab.entries.get(i)).map(|e| e.size).sum();
+        let under = tab.lib_folder.clone();
+        let mut pick: Option<Option<PathBuf>> = None;
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(format!("{} files  ·  {}", tab.visible.len(), human_size(bytes))).color(th.text).strong());
+            if let Some(u) = &under {
+                ui.label(RichText::new(format!("in {}", u.display())).color(th.text_weak));
+            }
+        });
+        egui::ScrollArea::horizontal().id_salt("lib-folders").max_height(36.0).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                let chip = |ui: &mut egui::Ui, on: bool, text: String, tip: String| -> bool {
+                    let b = egui::Button::new(RichText::new(text).color(if on { Color32::WHITE } else { th.text }).size(12.5)).fill(if on { th.accent } else { th.card }).corner_radius(12.0);
+                    ui.add(b).on_hover_text(tip).clicked()
+                };
+                if chip(ui, under.is_none(), "Everywhere".into(), "Every one on this PC".into()) {
+                    pick = Some(None);
+                }
+                for (p, n, b) in &folders {
+                    let name = p.file_name().map(|x| x.to_string_lossy().into_owned()).unwrap_or_else(|| p.display().to_string());
+                    if chip(ui, under.as_ref() == Some(p), format!("{}  {n}", truncate(&name, 22)), format!("{}\n{n} files, {}", p.display(), human_size(*b))) {
+                        pick = Some(if under.as_ref() == Some(p) { None } else { Some(p.clone()) });
+                    }
+                }
+            });
+        });
+        ui.add_space(4.0);
+        if let Some(p) = pick {
+            let t = &mut self.tabs[self.active];
+            t.lib_folder = p;
+            t.refilter(hidden);
+        }
+    }
 
     fn grid_view(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let th = self.theme;

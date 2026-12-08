@@ -23,7 +23,7 @@ use rayon::prelude::*;
 use crate::entries::{self, Entry};
 
 /// More than this many results stops the search (the list stays usable).
-pub const MAX_RESULTS: usize = 20_000;
+pub const MAX_RESULTS: usize = 50_000;
 /// A finished list this old is refreshed in the background on the next search.
 const REFRESH_AFTER: Duration = Duration::from_secs(60);
 /// Walk threads: reading folders waits on the disk, not the CPU, so more
@@ -205,17 +205,26 @@ fn folder_walk(dir: &Path) -> Arc<Walk> {
     w
 }
 
-/// A search typed by the user, ready to test names against: words lowered once.
+/// A search typed by the user, ready to test names against: words lowered
+/// once. Or a library: every file of one kind (all videos...).
 pub struct Matcher {
     words: Vec<(String, bool)>,
+    kind: Option<entries::Kind>,
 }
 
 impl Matcher {
     pub fn new(query: &str) -> Matcher {
-        Matcher { words: query.split_whitespace().map(|w| { let w = w.to_lowercase(); let wild = w.contains('*') || w.contains('?'); (w, wild) }).collect() }
+        Matcher { words: query.split_whitespace().map(|w| { let w = w.to_lowercase(); let wild = w.contains('*') || w.contains('?'); (w, wild) }).collect(), kind: None }
+    }
+
+    pub fn of_kind(kind: entries::Kind) -> Matcher {
+        Matcher { words: Vec::new(), kind: Some(kind) }
     }
 
     pub fn matches(&self, name: &str) -> bool {
+        if let Some(k) = self.kind {
+            return entries::kind_of(&entries::ext_of(name), false) == k;
+        }
         if self.words.is_empty() {
             return false;
         }
@@ -242,6 +251,11 @@ pub struct Progress {
 /// Search for `query` in every drive (`scope` None, `roots` = the drives) or
 /// below `scope`. Results arrive on `tx` in batches.
 pub fn start(query: &str, scope: Option<PathBuf>, roots: &[PathBuf], tx: Sender<Vec<Entry>>, cancel: Arc<AtomicBool>, ctx: egui::Context) -> Progress {
+    start_with(Matcher::new(query), scope, roots, tx, cancel, ctx)
+}
+
+/// Like `start`, with any matcher (a library: `Matcher::of_kind`).
+pub fn start_with(m: Matcher, scope: Option<PathBuf>, roots: &[PathBuf], tx: Sender<Vec<Entry>>, cancel: Arc<AtomicBool>, ctx: egui::Context) -> Progress {
     let walk = match &scope {
         Some(d) => folder_walk(d),
         None => pc_walk(roots),
@@ -250,7 +264,6 @@ pub fn start(query: &str, scope: Option<PathBuf>, roots: &[PathBuf], tx: Sender<
     let took_ms = Arc::new(AtomicU64::new(0));
     let capped = Arc::new(AtomicBool::new(false));
     let progress = Progress { scanned: walk.scanned.clone(), done: done.clone(), took_ms: took_ms.clone(), capped: capped.clone() };
-    let m = Matcher::new(query);
     std::thread::spawn(move || {
         let t0 = Instant::now();
         let mut seen = 0;
@@ -266,7 +279,7 @@ pub fn start(query: &str, scope: Option<PathBuf>, roots: &[PathBuf], tx: Sender<
                 .par_iter()
                 .filter(|c| scope.as_ref().is_none_or(|s| c.dir.starts_with(s)))
                 .flat_map_iter(|c| {
-                    c.items.iter().filter(|it| m.matches(&it.name)).map(|it| to_entry(&c.dir, it))
+                    c.items.iter().filter(|it| !it.is_dir && m.kind.is_some() || m.kind.is_none()).filter(|it| m.matches(&it.name)).map(|it| to_entry(&c.dir, it))
                 })
                 .collect();
             if !batch.is_empty() {
@@ -325,6 +338,8 @@ mod tests {
         assert!(!m.matches("mkv notes.txt"));
         assert!(!Matcher::new("  ").matches("anything"));
         assert!(Matcher::new("café").matches("Le Café.txt"));
+        let v = Matcher::of_kind(entries::Kind::Video);
+        assert!(v.matches("a.MKV") && !v.matches("a.txt"));
     }
 
     #[test]

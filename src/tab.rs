@@ -48,6 +48,8 @@ pub struct Search {
     pub scanned: Arc<std::sync::atomic::AtomicU64>,
     pub took_ms: Arc<std::sync::atomic::AtomicU64>,
     pub capped: Arc<AtomicBool>,
+    /// A library (every video on the PC...) rather than a typed search.
+    pub library: Option<entries::Kind>,
 }
 
 impl Drop for Search {
@@ -95,6 +97,9 @@ pub struct Tab {
     /// Back-stack depth at which Back returns to the space screens (set when
     /// a space screen sent you to a file).
     pub space_return: Option<usize>,
+    /// In a library: only files below this folder.
+    pub lib_folder: Option<PathBuf>,
+    lib_cache: (usize, Vec<(PathBuf, usize, u64)>),
 }
 
 impl Tab {
@@ -123,6 +128,8 @@ impl Tab {
             band: None,
             type_ahead: (String::new(), 0.0),
             space_return: None,
+            lib_folder: None,
+            lib_cache: (0, Vec::new()),
         }
     }
 
@@ -237,13 +244,31 @@ impl Tab {
     }
 
     pub fn refilter(&mut self, show_hidden: bool) {
-        let searching = self.search.is_some();
+        // A typed search already matched names; a library is filtered by the box like a folder.
+        let typed = self.search.as_ref().is_some_and(|s| s.library.is_none());
+        let under = self.lib_folder.clone();
         self.visible = (0..self.entries.len())
             .filter(|&i| {
                 let e = &self.entries[i];
-                (show_hidden || !e.hidden) && (searching || self.filter.is_empty() || entries::matches_filter(&e.name, &self.filter))
+                (show_hidden || !e.hidden)
+                    && (typed || self.filter.is_empty() || entries::matches_filter(&e.name, &self.filter))
+                    && under.as_ref().is_none_or(|u| e.path.starts_with(u))
             })
             .collect();
+    }
+
+    /// In a library: the folders holding the most matches, for narrowing.
+    /// Every ancestor counts its files, so "D:\\Movies" (800 files in 800
+    /// subfolders) wins over any one movie folder; a folder whose files all
+    /// sit in one subfolder is left out for that subfolder. (folder, files,
+    /// bytes), most files first. Cached until more results arrive.
+    pub fn library_folders(&mut self, n: usize) -> Vec<(PathBuf, usize, u64)> {
+        if self.lib_cache.0 == self.entries.len() && !self.lib_cache.1.is_empty() {
+            return self.lib_cache.1.clone();
+        }
+        let v = folder_facets(self.entries.iter().map(|e| (e.path.as_path(), e.size)), n);
+        self.lib_cache = (self.entries.len(), v.clone());
+        v
     }
 
     pub fn resort(&mut self, sort: Sort, show_hidden: bool) {
@@ -436,6 +461,7 @@ impl Tab {
             scanned: Arc::new(std::sync::atomic::AtomicU64::new(n)),
             took_ms: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             capped: Arc::new(AtomicBool::new(false)),
+            library: None,
         });
     }
 
@@ -454,8 +480,58 @@ impl Tab {
         self.selected.clear();
         self.focus = None;
         self.error = None;
-        self.search = Some(Search { query, rx, cancel, done: p.done, scanned: p.scanned, took_ms: p.took_ms, capped: p.capped });
+        self.search = Some(Search { query, rx, cancel, done: p.done, scanned: p.scanned, took_ms: p.took_ms, capped: p.capped, library: None });
     }
+
+    /// Every file of `kind` on every drive (`roots`), as a list you can
+    /// narrow by folder and filter by name.
+    pub fn start_library(&mut self, kind: entries::Kind, title: &str, ctx: &egui::Context, roots: &[PathBuf]) {
+        let (tx, rx) = channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let p = crate::search::start_with(crate::search::Matcher::of_kind(kind), None, roots, tx, cancel.clone(), ctx.clone());
+        self.loc = Location::Computer;
+        self.entries.clear();
+        self.visible.clear();
+        self.selected.clear();
+        self.focus = None;
+        self.error = None;
+        self.filter.clear();
+        self.lib_folder = None;
+        self.search = Some(Search { query: title.to_string(), rx, cancel, done: p.done, scanned: p.scanned, took_ms: p.took_ms, capped: p.capped, library: Some(kind) });
+    }
+}
+
+/// See `Tab::library_folders`.
+pub fn folder_facets<'a>(files: impl Iterator<Item = (&'a Path, u64)>, n: usize) -> Vec<(PathBuf, usize, u64)> {
+    let mut m: std::collections::HashMap<&Path, (usize, u64)> = std::collections::HashMap::new();
+    for (p, size) in files {
+        for a in p.ancestors().skip(1).take(8) {
+            if a.parent().is_none() || a.as_os_str().is_empty() {
+                break; // a drive root says nothing
+            }
+            let x = m.entry(a).or_default();
+            x.0 += 1;
+            x.1 += size;
+        }
+    }
+    let mut all: Vec<(&Path, usize, u64)> = m.into_iter().map(|(p, (c, b))| (p, c, b)).collect();
+    // Most files first; for equal counts the deeper folder (the one that says more).
+    all.sort_by(|a, b| b.1.cmp(&a.1).then(b.0.components().count().cmp(&a.0.components().count())));
+    let mut out: Vec<(PathBuf, usize, u64)> = Vec::new();
+    for (p, c, b) in all {
+        if c < 2 && !out.is_empty() {
+            break;
+        }
+        // Same files as one already picked (a chain like Users > g > Videos): skip.
+        if out.iter().any(|(q, qc, _)| *qc == c && (q.starts_with(p) || p.starts_with(q))) {
+            continue;
+        }
+        out.push((p.to_path_buf(), c, b));
+        if out.len() >= n {
+            break;
+        }
+    }
+    out
 }
 
 pub fn friendly_io(e: &std::io::Error) -> String {
@@ -491,6 +567,21 @@ mod tests {
             .collect();
         t.refilter(false);
         t
+    }
+
+    #[test]
+    fn folder_facets_pick_meaningful_folders() {
+        let files: Vec<PathBuf> = (0..5)
+            .map(|i| PathBuf::from(format!("/d/Movies/Film {i}/film{i}.mkv")))
+            .chain((0..3).map(|i| PathBuf::from(format!("/home/g/Videos/clip{i}.mp4"))))
+            .collect();
+        let f = folder_facets(files.iter().map(|p| (p.as_path(), 10)), 10);
+        let names: Vec<_> = f.iter().map(|x| x.0.display().to_string()).collect();
+        assert_eq!(names[0], "/d/Movies");
+        assert_eq!(f[0].1, 5);
+        // /home/g/Videos, not /home or /home/g (same three files).
+        assert_eq!(names[1], "/home/g/Videos");
+        assert_eq!(f.len(), 2 + 0, "{names:?}");
     }
 
     #[test]

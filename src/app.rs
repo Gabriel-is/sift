@@ -48,6 +48,8 @@ pub enum Action {
     OpenInScrub(PathBuf),
     Analyze(PathBuf),
     SelectAll,
+    /// Open a tab with every file of a kind on the PC (all videos...).
+    Library(entries::Kind),
     /// Open a tab listing these files (all copies of a duplicate...).
     ShowFiles { title: String, paths: Vec<PathBuf> },
     Toast(String),
@@ -604,6 +606,14 @@ impl App {
             }
             Action::SelectAll => self.tab().select_all(),
             Action::Toast(s) => self.toast(s),
+            Action::Library(kind) => {
+                let roots: Vec<PathBuf> = self.drives.iter().map(|d| d.mount.clone()).collect();
+                let title = library_title(kind);
+                let mut t = Tab::new(Location::Computer);
+                t.start_library(kind, title, ctx, &roots);
+                self.tabs.push(t);
+                self.active = self.tabs.len() - 1;
+            }
             Action::ShowFiles { title, paths } => {
                 let mut t = Tab::new(Location::Computer);
                 t.show_list(title, paths.iter().filter_map(|p| entries::Entry::from_path(p).ok()).collect());
@@ -1133,7 +1143,8 @@ impl App {
         let roots: Vec<PathBuf> = self.drives.iter().map(|d| d.mount.clone()).collect();
         let now = self.now;
         let tab = &mut self.tabs[self.active];
-        let pc = tab.loc == Location::Computer;
+        let lib = tab.search.as_ref().is_some_and(|s| s.library.is_some());
+        let pc = tab.loc == Location::Computer && !lib;
         let mut text = tab.filter.clone();
         let resp = ui.add_sized(vec2(width, 30.0), egui::TextEdit::singleline(&mut text).hint_text(hint).margin(egui::Margin { left: 10, right: 28, top: 6, bottom: 6 }));
         icons::paint(ui.painter(), egui::Rect::from_center_size(resp.rect.right_center() - vec2(16.0, 0.0), vec2(14.0, 14.0)), Icon::Search, th.text_faint);
@@ -1147,7 +1158,9 @@ impl App {
         }
         if resp.changed() {
             tab.filter = text.clone();
-            if text.trim().is_empty() {
+            if lib {
+                // A library filters what it found, like a folder.
+            } else if text.trim().is_empty() {
                 self.search_due = None;
                 if tab.search.is_some() {
                     tab.reload(ctx);
@@ -1160,14 +1173,14 @@ impl App {
             tab.refilter(hidden);
         }
         // Enter searches subfolders too.
-        if resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) && !text.trim().is_empty() {
+        if !lib && resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) && !text.trim().is_empty() {
             self.search_due = None;
             tab.start_search(text.trim().to_string(), ctx, &roots);
         }
         if resp.has_focus() && ui.input(|i| i.key_pressed(Key::Escape)) {
             tab.filter.clear();
             self.search_due = None;
-            if tab.search.is_some() {
+            if tab.search.is_some() && !lib {
                 tab.reload(ctx);
             }
             tab.refilter(hidden);
@@ -1257,6 +1270,20 @@ impl App {
                 self.save_soon();
             }
             self.groups_section(ui, &th);
+            ui.add_space(8.0);
+            section(ui, &th, "Libraries");
+            let lib_now = self.tab_ref().search.as_ref().and_then(|s| s.library);
+            for (icon, kind) in [(Icon::Videos, entries::Kind::Video), (Icon::Music, entries::Kind::Audio), (Icon::Pictures, entries::Kind::Image), (Icon::Documents, entries::Kind::Document)] {
+                let r = side_item(ui, &th, icon, library_title(kind), lib_now == Some(kind), None).on_hover_text("Every one on this PC, in one list. Narrow it down by folder at the top.");
+                if r.clicked() {
+                    // Switch to its tab if one's open.
+                    if let Some(i) = self.tabs.iter().position(|t| t.search.as_ref().and_then(|s| s.library) == Some(kind)) {
+                        self.active = i;
+                    } else {
+                        self.actions.push(Action::Library(kind));
+                    }
+                }
+            }
             ui.add_space(8.0);
             section(ui, &th, "Drives");
             let on = cur == Location::Computer;
@@ -1629,6 +1656,16 @@ pub fn truncate(s: &str, max: usize) -> String {
         let mut t: String = s.chars().take(max.saturating_sub(1)).collect();
         t.push('…');
         t
+    }
+}
+
+pub fn library_title(k: entries::Kind) -> &'static str {
+    match k {
+        entries::Kind::Video => "All videos",
+        entries::Kind::Audio => "All music",
+        entries::Kind::Image => "All pictures",
+        entries::Kind::Document => "All documents",
+        _ => "All files",
     }
 }
 
