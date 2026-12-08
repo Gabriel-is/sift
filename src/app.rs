@@ -123,7 +123,7 @@ pub struct App {
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>, start: Option<PathBuf>) -> App {
         let settings = Settings::load();
-        let theme = Theme::get(settings.dark);
+        let theme = Theme::named(&settings.theme, settings.dark);
         crate::theme::install_fonts(&cc.egui_ctx);
         theme.apply(&cc.egui_ctx);
         egui_extras_install(&cc.egui_ctx);
@@ -213,7 +213,7 @@ impl App {
             grid_cols: 1,
             fallback: None,
             scroll: (0.0, 0.0),
-            feedback: crate::feedback::FeedbackUi::default(),
+            feedback: { let mut f = crate::feedback::FeedbackUi::default(); f.open = std::env::var_os("SIFT_OPEN_FEEDBACK").is_some(); f },
             img_tx,
             img_rx,
         }
@@ -867,12 +867,7 @@ impl App {
                     self.actions.push(Action::Analyze(d.mount.clone()));
                 }
             }
-            if icons::button(ui, if th.dark { Icon::Sun } else { Icon::Moon }, 30.0, false, true, if th.dark { "Light mode" } else { "Dark mode" }).clicked() {
-                self.settings.dark = !self.settings.dark;
-                self.theme = Theme::get(self.settings.dark);
-                self.theme.apply(ctx);
-                self.save_soon();
-            }
+            self.theme_menu(ui, ctx);
             self.more_menu(ui);
             let (done, total, _) = self.feedback.counts();
             let label = if done == 0 { "Feedback".to_string() } else { format!("Feedback {done}/{total}") };
@@ -1060,6 +1055,52 @@ impl App {
         }
         if resp.clicked() {
             self.address_edit = self.current_dir().map(|d| d.display().to_string());
+        }
+    }
+
+    /// The toolbar's theme button: every theme with its colors, click to wear it.
+    fn theme_menu(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let th = self.theme;
+        let r = icons::button(ui, if th.dark { Icon::Moon } else { Icon::Sun }, 30.0, false, true, "Theme");
+        let id = ui.make_persistent_id("theme-menu");
+        if r.clicked() {
+            ui.memory_mut(|m| m.toggle_popup(id));
+        }
+        let mut pick = None;
+        egui::popup_below_widget(ui, id, &r, egui::PopupCloseBehavior::CloseOnClickOutside, |ui| {
+            ui.set_min_width(230.0);
+            ui.label(RichText::new("Theme").strong());
+            egui::ScrollArea::vertical().max_height(ctx.screen_rect().height() - 160.0).show(ui, |ui| {
+                for t in Theme::all() {
+                    let on = t.name == th.name;
+                    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 30.0), Sense::click());
+                    if on || resp.hovered() {
+                        ui.painter().rect_filled(rect, CornerRadius::same(6), if on { th.selected } else { th.hover });
+                    }
+                    // Swatch: the theme's background with its accent sweep.
+                    let sw = egui::Rect::from_min_size(rect.min + vec2(6.0, 6.0), vec2(44.0, 18.0));
+                    ui.painter().rect_filled(sw, CornerRadius::same(4), t.bg);
+                    let strip = egui::Rect::from_min_max(egui::pos2(sw.left() + 4.0, sw.center().y - 2.0), egui::pos2(sw.right() - 4.0, sw.center().y + 3.0));
+                    let n = 12;
+                    for k in 0..n {
+                        let f0 = k as f32 / n as f32;
+                        let seg = egui::Rect::from_min_max(egui::pos2(strip.left() + strip.width() * f0, strip.top()), egui::pos2(strip.left() + strip.width() * (f0 + 1.0 / n as f32), strip.bottom()));
+                        ui.painter().rect_filled(seg, CornerRadius::ZERO, t.sample(f0));
+                    }
+                    ui.painter().rect_stroke(sw, CornerRadius::same(4), Stroke::new(1.0_f32, th.line), egui::StrokeKind::Inside);
+                    ui.painter().text(egui::pos2(sw.right() + 10.0, rect.center().y), egui::Align2::LEFT_CENTER, t.name, egui::FontId::proportional(13.5), th.text);
+                    if resp.clicked() {
+                        pick = Some(t);
+                    }
+                }
+            });
+        });
+        if let Some(t) = pick {
+            self.settings.theme = t.name.to_string();
+            self.settings.dark = t.dark;
+            self.theme = t;
+            self.theme.apply(ctx);
+            self.save_soon();
         }
     }
 

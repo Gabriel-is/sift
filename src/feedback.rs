@@ -278,14 +278,22 @@ impl FeedbackUi {
         let mut out = None;
         let mut open = self.open;
         let (done, total, broken) = self.counts();
+        // Open big and fully on screen: most of the window's height, centered.
+        let screen = ctx.screen_rect();
+        let size = vec2((screen.width() - 80.0).clamp(420.0, 820.0), (screen.height() - 90.0).clamp(320.0, 900.0));
         egui::Window::new("Test & feedback")
             .open(&mut open)
-            .default_size(vec2(640.0, 620.0))
-            .min_width(480.0)
+            .default_size(size)
+            .default_pos(egui::pos2(screen.center().x - size.x / 2.0, screen.top() + 45.0))
+            .max_size(screen.size() - vec2(24.0, 24.0))
+            .min_size(vec2(420.0, 320.0))
+            .constrain(true)
+            .resizable(true)
             .collapsible(false)
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    for (p, label) in [(Page::Checklist, format!("Checklist  {done}/{total}")), (Page::Notes, format!("Notes  {}", self.data.notes.len()))] {
+                    let broken_txt = if broken > 0 { format!("  ·  {broken} broken") } else { String::new() };
+                    for (p, label) in [(Page::Checklist, format!("Checklist  {done}/{total}{broken_txt}")), (Page::Notes, format!("Notes  {}", self.data.notes.len()))] {
                         let on = self.page == p;
                         let b = egui::Button::new(RichText::new(label).color(if on { Color32::WHITE } else { th.text })).fill(if on { th.accent } else { th.card }).corner_radius(14.0);
                         if ui.add(b).clicked() {
@@ -296,9 +304,6 @@ impl FeedbackUi {
                         ui.add(egui::TextEdit::singleline(&mut self.data.tester).hint_text("Your name").desired_width(120.0)).changed().then(|| self.dirty_at = Some(now));
                     });
                 });
-                if broken > 0 {
-                    ui.label(RichText::new(format!("{broken} marked broken")).color(th.danger).small());
-                }
                 ui.add_space(4.0);
                 // Quick note, always at hand.
                 egui::Frame::new().fill(th.card).corner_radius(10).inner_margin(10).show(ui, |ui| {
@@ -324,18 +329,26 @@ impl FeedbackUi {
                     });
                 });
                 ui.add_space(6.0);
-                let bottom_h = 64.0;
-                egui::ScrollArea::vertical().max_height(ui.available_height() - bottom_h).auto_shrink([false, false]).show(ui, |ui| match self.page {
+                let bottom_h = 84.0;
+                egui::ScrollArea::vertical()
+                    .id_salt(("feedback", self.page == Page::Checklist))
+                    .max_height((ui.available_height() - bottom_h).max(120.0))
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| match self.page {
                     Page::Checklist => {
                         for (area, items) in CHECKLIST {
                             ui.add_space(6.0);
                             ui.label(RichText::new(*area).strong().size(14.0).color(th.text));
                             for (id, text) in *items {
                                 let r = self.data.results.entry(id.to_string()).or_default();
-                                ui.horizontal(|ui| {
+                                // One fixed-shape row: verdict buttons, the item
+                                // (wrapping in its own column), a note box that's
+                                // always there, so nothing moves when you use it.
+                                let note_w = (ui.available_width() * 0.32).clamp(140.0, 260.0);
+                                ui.horizontal_top(|ui| {
                                     for (v, label, col) in [(Verdict::Works, "✔", th.good), (Verdict::Meh, "~", th.warn), (Verdict::Broken, "✖", th.danger)] {
                                         let on = r.verdict == v;
-                                        let b = egui::Button::new(RichText::new(label).color(if on { Color32::WHITE } else { col })).fill(if on { col } else { th.card }).min_size(vec2(26.0, 22.0));
+                                        let b = egui::Button::new(RichText::new(label).color(if on { Color32::WHITE } else { col })).fill(if on { col } else { th.card }).min_size(vec2(26.0, 24.0));
                                         let tip = match v {
                                             Verdict::Works => "Works",
                                             Verdict::Meh => "Works, but…",
@@ -346,16 +359,17 @@ impl FeedbackUi {
                                             self.dirty_at = Some(now);
                                         }
                                     }
-                                    ui.add(egui::Label::new(RichText::new(*text).color(if r.verdict == Verdict::Untested { th.text } else { th.text_weak })).wrap());
-                                });
-                                if r.verdict != Verdict::Untested || !r.note.is_empty() {
-                                    ui.horizontal(|ui| {
-                                        ui.add_space(96.0);
-                                        if ui.add(egui::TextEdit::singleline(&mut r.note).hint_text("Note (optional)").desired_width(f32::INFINITY)).changed() {
-                                            self.dirty_at = Some(now);
-                                        }
+                                    let text_w = (ui.available_width() - note_w - ui.spacing().item_spacing.x).max(80.0);
+                                    ui.allocate_ui_with_layout(vec2(text_w, 24.0), egui::Layout::top_down(egui::Align::Min), |ui| {
+                                        ui.set_width(text_w);
+                                        ui.add_space(4.0);
+                                        ui.add(egui::Label::new(RichText::new(*text).color(if r.verdict == Verdict::Untested { th.text } else { th.text_weak })).wrap());
                                     });
-                                }
+                                    if ui.add(egui::TextEdit::singleline(&mut r.note).hint_text(RichText::new("note").color(th.text_faint)).desired_width(note_w)).changed() {
+                                        self.dirty_at = Some(now);
+                                    }
+                                });
+                                ui.add_space(2.0);
                             }
                         }
                     }
@@ -418,9 +432,8 @@ impl FeedbackUi {
                         out = Some(Out::Url(self.issue_url(about)));
                     }
                 });
-                if let Some(s) = &self.status {
-                    ui.label(RichText::new(s).color(th.text_faint).small());
-                }
+                // Always there (blank until something happens), so the window doesn't jump.
+                ui.label(RichText::new(self.status.as_deref().unwrap_or(" ")).color(th.text_faint).small());
             });
         if !open {
             self.save();

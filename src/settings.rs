@@ -18,6 +18,8 @@ pub enum ViewMode {
 #[serde(default)]
 pub struct Settings {
     pub dark: bool,
+    /// Theme name (Theme::all); empty = Dark or Light from `dark`.
+    pub theme: String,
     pub view: ViewMode,
     /// Tile width in the grid (Ctrl+wheel changes it).
     pub tile: f32,
@@ -42,6 +44,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             dark: true,
+            theme: String::new(),
             view: ViewMode::Grid,
             tile: 168.0,
             sort: Sort::default(),

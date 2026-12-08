@@ -16,7 +16,7 @@ use super::tips::{self, Tip};
 use crate::app::{truncate, Action, App, Confirm};
 use crate::entries::{self, human_size};
 use crate::icons;
-use crate::theme::{category_color, ring_color, Theme};
+use crate::theme::{category_color, Theme};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum SpaceTab {
@@ -766,7 +766,7 @@ fn sunburst(ui: &mut egui::Ui, th: &Theme, node: &Node, path: &[String], rect: R
             let (sa, sb) = ((a + pad) as f32, (a + s - pad) as f32);
             names.push(ch.name.clone());
             let hit = pointer.0 >= r0 && pointer.0 <= r1 && (pointer.1 as f64) >= a && (pointer.1 as f64) < a + s;
-            let mut col = if ch.unseen || ch.aggregate { if th.dark { Color32::from_gray(70) } else { Color32::from_gray(200) } } else { ring_color(h, depth, th.dark) };
+            let mut col = if ch.unseen || ch.aggregate { if th.dark { Color32::from_gray(70) } else { Color32::from_gray(200) } } else { th.ring(h, 7, depth) };
             if !ch.is_dir && !ch.aggregate && !ch.unseen {
                 col = col.gamma_multiply(0.82);
             }
@@ -823,7 +823,7 @@ fn children_list(ui: &mut egui::Ui, th: &Theme, node: &Node, path: &[String], ev
                 ui.painter().rect_filled(r, CornerRadius::same(6), th.hover);
             }
             let ir = Rect::from_min_size(r.min + vec2(6.0, 8.0), vec2(18.0, 18.0));
-            let col = if ch.unseen || ch.aggregate { th.text_faint } else { ring_color(i, 0, th.dark) };
+            let col = if ch.unseen || ch.aggregate { th.text_faint } else { th.ring(i, 7, 0) };
             if ch.is_dir {
                 icons::folder(ui.painter(), ir, col);
             } else {
