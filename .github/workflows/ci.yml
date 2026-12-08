@@ -19,6 +19,8 @@ jobs:
 
   windows:
     runs-on: windows-latest
+    permissions:
+      contents: write   # attach the zip to the release on version tags
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -36,3 +38,16 @@ jobs:
         with:
           name: sift-windows-x64
           path: dist/sift
+      - name: Zip
+        shell: pwsh
+        run: |
+          $v = (Select-String -Path Cargo.toml -Pattern '^version = "(.*)"').Matches[0].Groups[1].Value
+          Rename-Item dist/sift "sift-$v-windows-x64"
+          Compress-Archive "dist/sift-$v-windows-x64" "dist/sift-$v-windows-x64.zip"
+      # A release made on GitHub with a v* tag gets the zip attached here.
+      - name: Attach to release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*.zip
+          prerelease: true
