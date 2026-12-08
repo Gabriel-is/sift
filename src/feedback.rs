@@ -16,7 +16,7 @@ pub const ISSUES_URL: &str = "https://github.com/Gabriel-is/sift/issues/new";
 pub const CHECKLIST: &[(&str, &[(&str, &str)])] = &[
     ("Getting started", &[
         ("start", "sift opens without errors and shows your home folder (or the folder you opened it with)"),
-        ("mpv", "Video previews work (if not, the ••• menu says libmpv is missing)"),
+        ("mpv", "Video previews work (if not, the Help menu says libmpv is missing)"),
         ("restore", "Close and reopen: your tabs, view, sidebar width and theme come back"),
     ]),
     ("Browsing", &[
@@ -25,7 +25,7 @@ pub const CHECKLIST: &[(&str, &[(&str, &str)])] = &[
         ("thispc", "This PC shows every drive with free space; clicking one opens it"),
         ("sidebar", "Sidebar places, drives and pinned folders open on click; middle-click opens a new tab"),
         ("views", "Switch thumbnails / details; Ctrl+wheel resizes thumbnails; details columns sort and resize"),
-        ("hidden", "Eye button shows and hides hidden files; ••• menu toggles file extensions"),
+        ("hidden", "Eye button shows and hides hidden files; View → File name extensions toggles them"),
         ("live", "Make, rename or delete a file in another app: the folder updates by itself"),
         ("big", "Open a folder with thousands of files: scrolling stays smooth"),
     ]),
@@ -65,7 +65,7 @@ pub const CHECKLIST: &[(&str, &[(&str, &str)])] = &[
         ("thumbs", "Thumbnails look like Explorer's (PDFs, Office files, apps, images)"),
         ("props", "Alt+Enter or Properties opens the Windows Properties dialog"),
         ("openwith", "Open with… lets you pick an app"),
-        ("terminal", "••• → Open terminal here opens Windows Terminal (or cmd) in that folder"),
+        ("terminal", "File → Open terminal here opens Windows Terminal (or cmd) in that folder"),
         ("bin", "Sidebar → Recycle Bin opens it"),
     ]),
     ("Search and tabs", &[
@@ -90,7 +90,12 @@ pub const CHECKLIST: &[(&str, &[(&str, &str)])] = &[
     ]),
     ("Claude", &[
         ("askclaude", "Right-click a file → Ask Claude about this: a Claude chat opens, already told what the file is"),
-        ("mcp", "••• → Connect sift to Claude (MCP), paste the command in a terminal: Claude Code can then search your files"),
+        ("mcp", "Tools → Connect sift to Claude (MCP), paste the command in a terminal: Claude Code can then search your files"),
+    ]),
+    ("Install and updates", &[
+        ("installer", "sift-…-setup.exe installs without asking for admin; sift is in the Start menu, and right-click a folder → Open in sift works"),
+        ("autoupdate", "When a newer version is out, the status bar says \"Restart to update\"; after the restart, Help shows the new version"),
+        ("menubar", "The menu bar (File, Edit, View, Go, Tools, Help) has everything the old ••• menu had; Help → Keyboard shortcuts lists them all"),
     ]),
     ("Look and feel", &[
         ("theme", "The theme button (moon/sun) lists every theme; each one looks right, and it comes back after a restart"),

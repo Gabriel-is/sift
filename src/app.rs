@@ -20,6 +20,8 @@ use crate::tab::{Location, Tab, TabView};
 use crate::theme::Theme;
 use crate::thumbs::Thumbs;
 
+mod menubar;
+
 pub enum Action {
     Open(PathBuf),
     OpenNewTab(PathBuf),
@@ -129,6 +131,7 @@ pub struct App {
     pub fallback: Option<(Vec<PathBuf>, egui::Pos2)>,
     pub scroll: (f32, f32),
     pub feedback: crate::feedback::FeedbackUi,
+    pub help: menubar::HelpWindows,
     pub img_tx: Sender<(PathBuf, Option<egui::ColorImage>)>,
     pub img_rx: Receiver<(PathBuf, Option<egui::ColorImage>)>,
 }
@@ -231,6 +234,7 @@ impl App {
             fallback: None,
             scroll: (0.0, 0.0),
             feedback: { let mut f = crate::feedback::FeedbackUi::default(); f.open = std::env::var_os("SIFT_OPEN_FEEDBACK").is_some(); f },
+            help: Default::default(),
             img_tx,
             img_rx,
         };
@@ -753,6 +757,10 @@ impl App {
                     self.address_edit = self.current_dir().map(|d| d.display().to_string());
                     continue;
                 }
+                (Key::Slash, true, _, _) => {
+                    self.help.keys = !self.help.keys;
+                    continue;
+                }
                 (Key::F1, _, _, _) => {
                     self.feedback.load();
                     self.feedback.open = !self.feedback.open;
@@ -978,7 +986,6 @@ impl App {
                 }
             }
             self.theme_menu(ui, ctx);
-            self.more_menu(ui);
             let (done, total, _) = self.feedback.counts();
             let label = if done == 0 { "Feedback".to_string() } else { format!("Feedback {done}/{total}") };
             if ui.add(egui::Button::new(RichText::new(label).color(Color32::WHITE).size(12.5)).fill(th.accent).corner_radius(13.0)).on_hover_text("Things to test, and notes for the developer (F1)").clicked() {
@@ -986,118 +993,6 @@ impl App {
                 self.feedback.open = !self.feedback.open;
             }
         });
-    }
-
-    fn more_menu(&mut self, ui: &mut egui::Ui) {
-        let th = self.theme;
-        let r = ui.menu_button(RichText::new("•••").color(th.text_weak).size(13.0), |ui| {
-            ui.set_min_width(230.0);
-            let dir = self.current_dir();
-            let has_sel = !self.tab_ref().selected.is_empty();
-            if ui.add_enabled(dir.is_some(), egui::Button::new("New folder").shortcut_text("Ctrl+Shift+N")).clicked() {
-                self.actions.push(Action::NewFolder);
-                ui.close_menu();
-            }
-            if ui.add_enabled(dir.is_some(), egui::Button::new("New text document")).clicked() {
-                self.actions.push(Action::NewTextFile);
-                ui.close_menu();
-            }
-            ui.separator();
-            if ui.add(egui::Button::new("Select all").shortcut_text("Ctrl+A")).clicked() {
-                self.actions.push(Action::SelectAll);
-                ui.close_menu();
-            }
-            if ui.button("Invert selection").clicked() {
-                self.tab().invert_selection();
-                ui.close_menu();
-            }
-            if ui.add_enabled(!self.undo.is_empty(), egui::Button::new(self.undo.last().map(|u| u.label()).unwrap_or_else(|| "Undo".into())).shortcut_text("Ctrl+Z")).clicked() {
-                self.actions.push(Action::Undo);
-                ui.close_menu();
-            }
-            ui.separator();
-            if let Some(d) = &dir {
-                if ui.button("Open terminal here").clicked() {
-                    self.actions.push(Action::Terminal(d.clone()));
-                    ui.close_menu();
-                }
-                let pinned = self.settings.pinned.contains(d);
-                if ui.button(if pinned { "Unpin this folder" } else { "Pin this folder to the sidebar" }).clicked() {
-                    self.actions.push(if pinned { Action::Unpin(d.clone()) } else { Action::Pin(d.clone()) });
-                    ui.close_menu();
-                }
-                if ui.button("Open in the system file manager").clicked() {
-                    let _ = shell::open(d);
-                    ui.close_menu();
-                }
-            }
-            if ui.add_enabled(has_sel, egui::Button::new("Copy path").shortcut_text("Ctrl+Shift+C")).clicked() {
-                let p = self.tab_ref().selected_paths();
-                self.actions.push(Action::CopyPath(p));
-                ui.close_menu();
-            }
-            if ui.add_enabled(has_sel, egui::Button::new("Ask Claude about the selection")).clicked() {
-                let p = self.tab_ref().selected_paths();
-                self.actions.push(Action::AskClaude(p));
-                ui.close_menu();
-            }
-            if ui.button("Connect sift to Claude (MCP)…").on_hover_text("Copies the command that lets Claude Code search your files and disk usage through sift").clicked() {
-                ctx_copy_mcp(ui.ctx());
-                self.toast("Copied. Paste it in a terminal: Claude Code can then use sift's search and disk tools.");
-                ui.close_menu();
-            }
-            ui.separator();
-            let mut ext = self.settings.show_extensions;
-            if ui.button(format!("Check for updates (this is {})", crate::update::current())).clicked() {
-                crate::update::start_check(self.settings.update_prerelease, self.settings.auto_update || crate::update::can_install(), true, ui.ctx().clone());
-                ui.close_menu();
-            }
-            let mut auto = self.settings.auto_update;
-            if ui.checkbox(&mut auto, "Install updates automatically").on_hover_text("Downloads new versions in the background and installs them when you close sift").changed() {
-                self.settings.auto_update = auto;
-                self.save_soon();
-            }
-            ui.separator();
-            if ui.checkbox(&mut ext, "File name extensions").changed() {
-                self.settings.show_extensions = ext;
-                self.save_soon();
-            }
-            let mut ff = self.settings.sort.folders_first;
-            if ui.checkbox(&mut ff, "Folders first").changed() {
-                self.settings.sort.folders_first = ff;
-                let (s, h) = (self.settings.sort, self.settings.show_hidden);
-                for t in &mut self.tabs {
-                    t.resort(s, h);
-                }
-                self.save_soon();
-            }
-            let mut hp = self.settings.hover_play;
-            if ui.checkbox(&mut hp, "Play videos on hover").changed() {
-                self.settings.hover_play = hp;
-                self.save_soon();
-            }
-            let mut hs = self.settings.hover_sound;
-            if ui.checkbox(&mut hs, "Hover previews with sound").changed() {
-                self.settings.hover_sound = hs;
-                self.save_soon();
-            }
-            ui.separator();
-            ui.label(RichText::new("Sort by").color(th.text_weak).small());
-            use crate::entries::SortKey;
-            for (k, label) in [(SortKey::Name, "Name"), (SortKey::Modified, "Date modified"), (SortKey::Type, "Type"), (SortKey::Size, "Size")] {
-                let on = self.settings.sort.key == k;
-                let txt = if on { format!("{label}  {}", if self.settings.sort.descending { "↓" } else { "↑" }) } else { label.to_string() };
-                if ui.selectable_label(on, txt).clicked() {
-                    self.set_sort(k);
-                }
-            }
-            if let Some(e) = &self.mpv_error {
-                ui.separator();
-                ui.label(RichText::new("Video previews are off: libmpv wasn't found.").color(th.warn).small());
-                ui.label(RichText::new(truncate(e, 160)).color(th.text_faint).small());
-            }
-        });
-        r.response.on_hover_text("More");
     }
 
     pub fn set_sort(&mut self, k: crate::entries::SortKey) {
@@ -1226,11 +1121,7 @@ impl App {
             });
         });
         if let Some(t) = pick {
-            self.settings.theme = t.name.to_string();
-            self.settings.dark = t.dark;
-            self.theme = t;
-            self.theme.apply(ctx);
-            self.save_soon();
+            self.set_theme(t, ctx);
         }
     }
 
@@ -1833,6 +1724,9 @@ impl eframe::App for App {
         self.players(frame);
         let th = self.theme;
 
+        egui::TopBottomPanel::top("menubar").frame(egui::Frame::new().fill(th.sidebar).inner_margin(egui::Margin { left: 6, right: 6, top: 2, bottom: 0 })).show(ctx, |ui| {
+            self.menu_bar(ui, ctx);
+        });
         egui::TopBottomPanel::top("tabs").frame(egui::Frame::new().fill(th.sidebar).inner_margin(egui::Margin { left: 8, right: 8, top: 6, bottom: 0 })).show(ctx, |ui| {
             self.tab_strip(ui, ctx);
         });
@@ -1879,6 +1773,7 @@ impl eframe::App for App {
         self.info_card(ctx);
         self.fallback_menu(ctx);
         self.dialogs(ctx);
+        self.help_windows(ctx);
         let about = format!(
             "sift {} on {} {}; video previews {}",
             env!("CARGO_PKG_VERSION"),

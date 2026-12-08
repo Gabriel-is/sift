@@ -28,7 +28,14 @@ Open with, search, drag and drop with Explorer) and adds:
   already told what the file is (Claude Code in that folder if installed,
   else claude.ai). `sift --mcp` is an MCP server, so Claude can use sift's
   search and disk analysis: `claude mcp add sift -- "C:\path\to\sift.exe" --mcp`
-  (••• → Connect sift to Claude copies that line).
+  (Tools → Connect sift to Claude copies that line).
+- **Install and updates**: `sift-X.Y.Z-windows-x64-setup.exe` installs per
+  user (no admin), adds Start menu, "Open in sift" on folders, and an
+  optional desktop icon. Installed copies check GitHub releases, download
+  the next setup in the background, verify its SHA-256, and install it when
+  sift closes (Tools → Install updates automatically).
+- **Menus**: File, Edit, View, Go, Tools, Help along the top, every item
+  with its shortcut; Help → Keyboard shortcuts (Ctrl+/) lists them all.
 - **Test & feedback** (F1): a built-in checklist and notes, exported as a
   Markdown report. See [docs/TESTING.md](docs/TESTING.md).
 
@@ -58,6 +65,9 @@ thumbnails there yet); Windows is the target.
 
 | File | What it does |
 |---|---|
+| `src/app/menubar.rs` | The menu bar, keyboard shortcuts and credits windows |
+| `src/update.rs` | Update checks, download + SHA-256 check, install on exit |
+| `installer/sift.iss` | Inno Setup script (CI builds the setup .exe) |
 | `src/app.rs` | window, toolbar, sidebar, tabs, keyboard, actions |
 | `src/browser.rs` | thumbnail grid, details list, preview pane, info card |
 | `src/tab.rs` | per-tab state: listing, selection, history, search, watcher |

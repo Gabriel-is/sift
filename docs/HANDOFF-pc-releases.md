@@ -74,6 +74,35 @@ The cloud session can't message PC sessions directly, so its answer is here.
   (••• → Connect sift to Claude copies `claude mcp add sift -- "<sift.exe>" --mcp`).
 - Video/audio opens in scrub when scrub is installed.
 
+## 0.3.0: first release with the installer
+
+Cargo.toml is at 0.3.0. Release it from the branch head with option B (let
+CI build): the tag's Windows job now builds the zip **and**
+`sift-0.3.0-windows-x64-setup.exe` + `.sha256` (Inno Setup via choco) and
+attaches all three. Auto-update only finds releases that have the setup
+.exe and its .sha256, so don't release 0.3.0 from a hand-made zip.
+
+```
+gh release create v0.3.0 --repo Gabriel-is/sift --target claude/file-explorer-disk-analysis-x4frz2 ^
+  --prerelease --title "sift 0.3.0" --notes-file docs/release-notes-0.3.0.md
+gh run watch --repo Gabriel-is/sift   # then: gh release view v0.3.0 --repo Gabriel-is/sift
+```
+
+If the Installer step fails, the log names the ISCC error; `installer/sift.iss`
+expects the package folder at `dist\sift` (`/DPkgDir=` overrides it).
+
+Notes for 0.3.0:
+- Installer: per-user, no admin; Start menu; right-click a folder → Open in sift.
+- Auto-updates: installed copies fetch new releases in the background and
+  install them on close ("Restart to update" in the status bar). Tools menu
+  turns it off or adds test versions.
+- Menu bar like scrub's: File, Edit, View, Go, Tools, Help, with shortcuts;
+  Help → Keyboard shortcuts (Ctrl+/), Report a problem, Credits & licenses.
+
+Check after release: install the setup on the PC, run it, then
+`set SIFT_UPDATE_PRETEND_VERSION=0.2.9` and start sift: it should find 0.3.0,
+download it and show "Restart to update".
+
 ## Releasing later versions
 
 Bump `version` in `Cargo.toml`, commit, push, then step 2B with the new tag.
