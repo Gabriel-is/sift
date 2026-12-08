@@ -21,6 +21,7 @@ use eframe::egui;
 use rayon::prelude::*;
 
 use crate::entries::{self, Entry};
+use crate::query::{self, Query};
 
 /// More than this many results stops the search (the list stays usable).
 pub const MAX_RESULTS: usize = 50_000;
@@ -205,40 +206,84 @@ fn folder_walk(dir: &Path) -> Arc<Walk> {
     w
 }
 
-/// A search typed by the user, ready to test names against: words lowered
-/// once. Or a library: every file of one kind (all videos...).
+/// Files carrying a tag, a person or a star, looked up by the app before the
+/// search starts. A folder in the set covers everything below it (folders
+/// are tagged by path).
+pub type LabelSet = Arc<std::collections::HashSet<PathBuf>>;
+
+/// A search typed by the user, ready to test items against (see
+/// `query.rs` for the filter tokens). Or a library: every file of one kind
+/// (all videos...). Or every file below a folder (the whole subtree).
 pub struct Matcher {
-    words: Vec<(String, bool)>,
+    q: Query,
     kind: Option<entries::Kind>,
+    all_files: bool,
+    /// Every set must hold the file (or a folder above it).
+    labels: Vec<LabelSet>,
 }
 
 impl Matcher {
     pub fn new(query: &str) -> Matcher {
-        Matcher { words: query.split_whitespace().map(|w| { let w = w.to_lowercase(); let wild = w.contains('*') || w.contains('?'); (w, wild) }).collect(), kind: None }
+        Matcher::from_query(Query::parse(query, crate::folderinfo::now_secs()))
+    }
+
+    pub fn from_query(q: Query) -> Matcher {
+        Matcher { q, kind: None, all_files: false, labels: Vec::new() }
     }
 
     pub fn of_kind(kind: entries::Kind) -> Matcher {
-        Matcher { words: Vec::new(), kind: Some(kind) }
+        Matcher { kind: Some(kind), ..Matcher::from_query(Query::default()) }
     }
 
+    /// Every file (not folders): "Open whole subtree".
+    pub fn all_files() -> Matcher {
+        Matcher { all_files: true, ..Matcher::from_query(Query::default()) }
+    }
+
+    /// Only files in all of these sets (tags, people, favourites).
+    pub fn with_labels(mut self, sets: Vec<LabelSet>) -> Matcher {
+        self.labels = sets;
+        self
+    }
+
+    pub fn query(&self) -> &Query {
+        &self.q
+    }
+
+    /// The name alone (no folder, size or date): for quick checks.
     pub fn matches(&self, name: &str) -> bool {
+        if self.all_files {
+            return true;
+        }
         if let Some(k) = self.kind {
             return entries::kind_of(&entries::ext_of(name), false) == k;
         }
-        if self.words.is_empty() {
+        !self.q.is_empty() && self.q.matches_name(name, false)
+    }
+
+    /// One walked item in `dir`; `rel` is `dir` below where the search started.
+    fn accepts(&self, dir: &Path, rel: &Path, it: &Item) -> bool {
+        if self.all_files {
+            return !it.is_dir;
+        }
+        if let Some(k) = self.kind {
+            return !it.is_dir && entries::kind_of(&entries::ext_of(&it.name), false) == k;
+        }
+        if self.q.is_empty() {
             return false;
         }
-        let lower;
-        let name = if name.bytes().any(|b| b.is_ascii_uppercase() || b >= 0x80) {
-            lower = name.to_lowercase();
-            lower.as_str()
-        } else {
-            name
-        };
-        self.words.iter().all(|(w, wild)| if *wild { entries::wildcard(name, w) } else { name.contains(w.as_str()) })
+        let modified = it.modified.and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs() as i64);
+        let facts = query::Facts { name: &it.name, rel_dir: rel, size: it.size, modified, is_dir: it.is_dir };
+        if !self.q.matches(&facts) {
+            return false;
+        }
+        if self.labels.is_empty() {
+            return true;
+        }
+        let full = dir.join(&*it.name);
+        self.labels.iter().all(|set| full.ancestors().any(|a| set.contains(a)))
     }
 }
-
 /// What a running search reports back to its tab.
 pub struct Progress {
     pub scanned: Arc<AtomicU64>,
@@ -279,7 +324,12 @@ pub fn start_with(m: Matcher, scope: Option<PathBuf>, roots: &[PathBuf], tx: Sen
                 .par_iter()
                 .filter(|c| scope.as_ref().is_none_or(|s| c.dir.starts_with(s)))
                 .flat_map_iter(|c| {
-                    c.items.iter().filter(|it| !it.is_dir && m.kind.is_some() || m.kind.is_none()).filter(|it| m.matches(&it.name)).map(|it| to_entry(&c.dir, it))
+                    let rel = match &scope {
+                        Some(s) => c.dir.strip_prefix(s).unwrap_or(&c.dir),
+                        None => c.dir.as_path(),
+                    };
+                    let m = &m;
+                    c.items.iter().filter(move |it| m.accepts(&c.dir, rel, it)).map(|it| to_entry(&c.dir, it))
                 })
                 .collect();
             if !batch.is_empty() {

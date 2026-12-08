@@ -10,6 +10,7 @@
 mod app;
 mod browser;
 mod claude;
+mod compress;
 mod entries;
 mod faces;
 mod feedback;
@@ -21,6 +22,7 @@ mod labels;
 mod mcp;
 mod mpv;
 mod preview;
+mod query;
 mod search;
 mod settings;
 mod shell;

@@ -23,6 +23,7 @@ raw-window-handle = "0.6"   # the window handle the native right-click menu and 
 rusqlite = { version = "0.37", features = ["bundled"] }  # toBe shared label store (labels.db), shared with scrub
 xxhash-rust = { version = "0.8", features = ["xxh3"] }      # x3s1 content hash for labels.db
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+lz4_flex = { version = "0.11", default-features = false, features = ["std"] }  # compression estimates (small, pure Rust)
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.62", features = [
