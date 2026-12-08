@@ -13,7 +13,7 @@ use crate::preview::{self, clock, MediaInfo, Player};
 use crate::settings::ViewMode;
 use crate::tab::Location;
 
-/// What's being dragged around inside sift.
+/// What's being dragged around inside trees.
 #[derive(Clone)]
 pub struct DragFiles(pub Vec<PathBuf>);
 

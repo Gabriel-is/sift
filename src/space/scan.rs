@@ -649,7 +649,7 @@ pub fn start(root: PathBuf, prev: Option<ScanResult>) -> Arc<ScanJob> {
     let job = Arc::new(job);
     let j = job.clone();
     std::thread::Builder::new()
-        .name("sift-scan".into())
+        .name("trees-scan".into())
         .spawn(move || {
             let r = run(&j);
             *j.result.lock().unwrap() = r;
@@ -770,7 +770,7 @@ fn finish(acc: Acc) -> Analysis {
     }
 }
 
-/// A job to `run` on the calling thread (tests, `sift --mcp`).
+/// A job to `run` on the calling thread (tests, `trees --mcp`).
 pub fn test_job(root: PathBuf) -> ScanJob {
     ScanJob {
         root,
@@ -798,7 +798,7 @@ mod tests {
 
     #[test]
     fn builds_tree_and_analysis() {
-        let d = std::env::temp_dir().join(format!("sift-scan-{}", std::process::id()));
+        let d = std::env::temp_dir().join(format!("trees-scan-{}", std::process::id()));
         let _ = fs::remove_dir_all(&d);
         write(&d.join("Movies/Heat (1995).mkv"), 400_000);
         write(&d.join("proj/.git/HEAD"), 10);
@@ -843,7 +843,7 @@ mod tests {
 
     #[test]
     fn quick_rescan_reads_only_changed_folders_and_matches_a_full_scan() {
-        let d = std::env::temp_dir().join(format!("sift-inc-{}", std::process::id()));
+        let d = std::env::temp_dir().join(format!("trees-inc-{}", std::process::id()));
         let _ = fs::remove_dir_all(&d);
         write(&d.join("Movies/a.mkv"), 300_000);
         write(&d.join("proj/.git/HEAD"), 10);
@@ -889,11 +889,11 @@ mod tests {
         fs::remove_dir_all(&d).unwrap();
     }
 
-    /// `SIFT_BENCH_DIR=F:\dev cargo test --release bench_quick_rescan -- --ignored --nocapture`
+    /// `TREES_BENCH_DIR=F:\dev cargo test --release bench_quick_rescan -- --ignored --nocapture`
     #[test]
     #[ignore]
     fn bench_quick_rescan() {
-        let d = PathBuf::from(std::env::var("SIFT_BENCH_DIR").expect("set SIFT_BENCH_DIR"));
+        let d = PathBuf::from(std::env::var("TREES_BENCH_DIR").expect("set TREES_BENCH_DIR"));
         let t = std::time::Instant::now();
         let full = run(&job_from(&d, None)).unwrap();
         let tf = t.elapsed();

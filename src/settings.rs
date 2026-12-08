@@ -1,7 +1,7 @@
-//! What sift remembers between runs, as JSON in the config folder
-//! (%APPDATA%\sift on Windows, ~/.config/sift on Linux).
+//! What trees remembers between runs, as JSON in the config folder
+//! (%APPDATA%\trees on Windows, ~/.config/trees on Linux).
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
@@ -36,12 +36,12 @@ pub struct Settings {
     pub pinned: Vec<PathBuf>,
     /// Named sets of folders that open together as tabs ("Work", "Videos").
     pub groups: Vec<Group>,
-    /// Download updates in the background and install them when sift closes.
+    /// Download updates in the background and install them when trees closes.
     pub auto_update: bool,
-    /// Offer pre-releases too (all sift releases are pre-releases for now).
+    /// Offer pre-releases too (all trees releases are pre-releases for now).
     pub update_prerelease: bool,
     pub recent: Vec<PathBuf>,
-    /// Folders open in tabs when sift closed.
+    /// Folders open in tabs when trees closed.
     pub tabs: Vec<PathBuf>,
     pub details_cols: [f32; 3],
 }
@@ -87,10 +87,31 @@ impl Default for Settings {
 }
 
 pub fn config_dir() -> PathBuf {
-    if let Some(d) = std::env::var_os("SIFT_CONFIG_DIR") {
+    if let Some(d) = std::env::var_os("TREES_CONFIG_DIR") {
         return PathBuf::from(d);
     }
-    dirs::config_dir().unwrap_or_else(std::env::temp_dir).join("sift")
+    let base = dirs::config_dir().unwrap_or_else(std::env::temp_dir);
+    let dir = base.join("trees");
+    migrate_from_sift(&base.join("sift"), &dir);
+    dir
+}
+
+/// trees was called sift: the first run copies the old config folder
+/// (settings, scans, notes) into the new one. The old folder stays.
+fn migrate_from_sift(old: &Path, new: &Path) {
+    if new.exists() || !old.is_dir() {
+        return;
+    }
+    fn copy(from: &Path, to: &Path) -> std::io::Result<()> {
+        std::fs::create_dir_all(to)?;
+        for e in std::fs::read_dir(from)? {
+            let e = e?;
+            let t = to.join(e.file_name());
+            if e.file_type()?.is_dir() { copy(&e.path(), &t)?; } else { std::fs::copy(e.path(), t)?; }
+        }
+        Ok(())
+    }
+    let _ = copy(old, new);
 }
 
 impl Settings {

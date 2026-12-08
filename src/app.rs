@@ -167,7 +167,7 @@ impl App {
                 Err(e) => mpv_error = Some(format!("{e:#}")),
             }
         } else {
-            mpv_error = Some("sift needs the OpenGL renderer for video previews".into());
+            mpv_error = Some("trees needs the OpenGL renderer for video previews".into());
         }
         let pane_player = if hover.is_some() {
             unsafe { Player::new(crate::gl_procs::cached_cb, std::ptr::null_mut(), rp, false) }.ok()
@@ -251,14 +251,14 @@ impl App {
             fallback: None,
             labels: Default::default(),
             scroll: (0.0, 0.0),
-            feedback: { let mut f = crate::feedback::FeedbackUi::default(); f.open = std::env::var_os("SIFT_OPEN_FEEDBACK").is_some(); f },
+            feedback: { let mut f = crate::feedback::FeedbackUi::default(); f.open = std::env::var_os("TREES_OPEN_FEEDBACK").is_some(); f },
             help: Default::default(),
             img_tx,
             img_rx,
         };
         // What the last update did (the helper leaves a note).
         if let Some(o) = crate::update::take_outcome() {
-            app.toast(if o.ok { format!("Updated to sift {}", o.version) } else { format!("The update to {} didn't install. {}", o.version, o.message) });
+            app.toast(if o.ok { format!("Updated to trees {}", o.version) } else { format!("The update to {} didn't install. {}", o.version, o.message) });
         }
         app
     }
@@ -413,10 +413,10 @@ impl App {
             self.update_seen = st.phase.clone();
             let v = st.release.as_ref().map(|r| r.version.to_string()).unwrap_or_default();
             match &st.phase {
-                Phase::UpToDate if st.manual => self.toast(format!("sift {} is the newest version", update::current())),
+                Phase::UpToDate if st.manual => self.toast(format!("trees {} is the newest version", update::current())),
                 Phase::Failed(e) if st.manual => self.toast(format!("Couldn't check for updates: {e}")),
-                Phase::Available if st.manual && !update::can_install() => self.toast(format!("sift {v} is out: this copy came from a zip, so get it from the releases page")),
-                Phase::Ready => self.toast(format!("sift {v} is ready: it installs when you close sift")),
+                Phase::Available if st.manual && !update::can_install() => self.toast(format!("trees {v} is out: this copy came from a zip, so get it from the releases page")),
+                Phase::Ready => self.toast(format!("trees {v} is ready: it installs when you close trees")),
                 _ => {}
             }
         }
@@ -433,19 +433,19 @@ impl App {
         match st.phase {
             Phase::Ready => {
                 let b = egui::Button::new(RichText::new(format!("Restart to update to {v}")).color(Color32::WHITE).small()).fill(th.accent).corner_radius(10.0);
-                if ui.add(b).on_hover_text("Closes sift, installs the update and opens sift again").clicked() {
+                if ui.add(b).on_hover_text("Closes trees, installs the update and opens trees again").clicked() {
                     update::install_on_exit(true);
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 }
             }
             Phase::Available => {
                 let page = st.release.as_ref().map(|r| r.page.clone()).unwrap_or_else(|| update::RELEASES_PAGE.into());
-                if ui.add(egui::Label::new(RichText::new(format!("sift {v} is out")).color(th.accent).small()).sense(Sense::click())).on_hover_text(&page).clicked() {
+                if ui.add(egui::Label::new(RichText::new(format!("trees {v} is out")).color(th.accent).small()).sense(Sense::click())).on_hover_text(&page).clicked() {
                     let _ = shell::open(Path::new(&page));
                 }
             }
             Phase::Downloading(d, t) => {
-                ui.label(RichText::new(format!("Downloading sift {v}… {:.0}%", d as f64 * 100.0 / t.max(1) as f64)).color(th.text_faint).small());
+                ui.label(RichText::new(format!("Downloading trees {v}… {:.0}%", d as f64 * 100.0 / t.max(1) as f64)).color(th.text_faint).small());
             }
             _ => {}
         }
@@ -640,7 +640,7 @@ impl App {
             }
             Action::Properties(paths) => {
                 if let Err(e) = shell::properties(self.hwnd, &paths) {
-                    // Elsewhere: sift's own info card.
+                    // Elsewhere: trees' own info card.
                     if let Some(p) = paths.first() {
                         self.apply(Action::Info(p.clone()), ctx);
                     } else {
@@ -1833,7 +1833,7 @@ impl eframe::App for App {
         self.dialogs(ctx);
         self.help_windows(ctx);
         let about = format!(
-            "sift {} on {} {}; video previews {}",
+            "trees {} on {} {}; video previews {}",
             env!("CARGO_PKG_VERSION"),
             std::env::consts::OS,
             std::env::consts::ARCH,
@@ -1873,7 +1873,7 @@ impl eframe::App for App {
         self.settings.tabs = self.tabs.iter().filter_map(|t| t.loc.folder().map(Path::to_path_buf)).collect();
         self.settings.save();
         self.feedback.save();
-        // A ready update installs now (a helper waits for sift to exit).
+        // A ready update installs now (a helper waits for trees to exit).
         crate::update::on_exit(self.settings.auto_update);
         // Players' GL objects go with the context; drop mpv cleanly.
         if let Some(p) = &mut self.hover {

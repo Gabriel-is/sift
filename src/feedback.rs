@@ -1,6 +1,6 @@
 //! "Test & feedback": a built-in checklist of things to try, with a result
 //! and a note per item, plus free-form notes (bugs, requests, ideas).
-//! Everything saves as you type to feedback.json in sift's config folder,
+//! Everything saves as you type to feedback.json in trees' config folder,
 //! and turns into one Markdown report to copy, save, or open as a GitHub issue.
 
 use std::path::PathBuf;
@@ -10,12 +10,12 @@ use serde::{Deserialize, Serialize};
 
 use crate::theme::Theme;
 
-pub const ISSUES_URL: &str = "https://github.com/Gabriel-is/sift/issues/new";
+pub const ISSUES_URL: &str = "https://github.com/Gabriel-is/trees/issues/new";
 
 /// (area, [(id, what to try)]). Ids stay stable so saved results survive edits to the wording.
 pub const CHECKLIST: &[(&str, &[(&str, &str)])] = &[
     ("Getting started", &[
-        ("start", "sift opens without errors and shows your home folder (or the folder you opened it with)"),
+        ("start", "trees opens without errors and shows your home folder (or the folder you opened it with)"),
         ("mpv", "Video previews work (if not, the Help menu says libmpv is missing)"),
         ("restore", "Close and reopen: your tabs, view, sidebar width and theme come back"),
     ]),
@@ -37,10 +37,10 @@ pub const CHECKLIST: &[(&str, &[(&str, &str)])] = &[
     ]),
     ("File operations", &[
         ("copy", "Ctrl+C / Ctrl+X / Ctrl+V copy and move, with a progress bar and Cancel"),
-        ("explorer-clip", "Copy in sift, paste in Explorer, and the other way round"),
+        ("explorer-clip", "Copy in trees, paste in Explorer, and the other way round"),
         ("conflict", "Paste where a file already exists: Replace / Keep both / Skip work"),
         ("drag", "Drag files onto a folder, a breadcrumb or the sidebar to move (hold Ctrl to copy)"),
-        ("drop-in", "Drag files from Explorer or the desktop into sift: they're copied here"),
+        ("drop-in", "Drag files from Explorer or the desktop into trees: they're copied here"),
         ("rename", "F2 renames in place (name selected without the extension); Esc cancels"),
         ("new", "Ctrl+Shift+N makes a new folder ready to rename"),
         ("recycle", "Delete sends to the Recycle Bin; Shift+Delete asks, then deletes for good"),
@@ -85,21 +85,21 @@ pub const CHECKLIST: &[(&str, &[(&str, &str)])] = &[
         ("clean", "\"Get space back\" suggests sensible things (build junk, caches, duplicates, old installers, Recycle Bin)"),
         ("largest", "\"Largest files\" lists the biggest files; videos preview on hover"),
         ("speed", "How long does a full scan of your biggest drive take? (put the time in the note)"),
-        ("cached", "Leave the space screen and come back (or restart sift): the last scan shows at once and updates behind it"),
+        ("cached", "Leave the space screen and come back (or restart trees): the last scan shows at once and updates behind it"),
         ("dupes", "Get space back → Likely duplicates: every copy is listed; \"Show all copies\" opens them side by side; Back returns here"),
     ]),
     ("Tags (shared with scrub)", &[
         ("tagpicker", "Right-click a file → Tags…: type a new tag and press Enter, or tick an existing one. Works on many files at once"),
         ("tagchips", "Select a tagged file: its tags show as chips under its name in the preview pane; × removes one"),
         ("tagsidebar", "Sidebar → Tags: click a tag to list every file with it, wherever it is. Drop files on a tag to tag them"),
-        ("tagscrub", "Tag a video in sift, then open scrub: the same tag is there (and the other way round)"),
+        ("tagscrub", "Tag a video in trees, then open scrub: the same tag is there (and the other way round)"),
     ]),
     ("Claude", &[
         ("askclaude", "Right-click a file → Ask Claude about this: a Claude chat opens, already told what the file is"),
-        ("mcp", "Tools → Connect sift to Claude (MCP), paste the command in a terminal: Claude Code can then search your files"),
+        ("mcp", "Tools → Connect trees to Claude (MCP), paste the command in a terminal: Claude Code can then search your files"),
     ]),
     ("Install and updates", &[
-        ("installer", "sift-…-setup.exe installs without asking for admin; sift is in the Start menu, and right-click a folder → Open in sift works"),
+        ("installer", "trees-…-setup.exe installs without asking for admin; trees is in the Start menu, and right-click a folder → Open in trees works"),
         ("autoupdate", "When a newer version is out, the status bar says \"Restart to update\"; after the restart, Help shows the new version"),
         ("menubar", "The menu bar (File, Edit, View, Go, Tools, Help) has everything the old ••• menu had; Help → Keyboard shortcuts lists them all"),
     ]),
@@ -139,7 +139,7 @@ pub struct Note {
     pub kind: NoteKind,
     pub text: String,
     pub at: String,
-    /// The folder sift was showing when the note was written.
+    /// The folder trees was showing when the note was written.
     pub location: String,
 }
 
@@ -217,7 +217,7 @@ impl FeedbackUi {
     /// The whole thing as Markdown.
     pub fn report(&self, about: &str) -> String {
         let (done, total, broken) = self.counts();
-        let mut s = String::from("# sift test notes\n\n");
+        let mut s = String::from("# trees test notes\n\n");
         if !self.data.tester.trim().is_empty() {
             s.push_str(&format!("Tester: {}\n", self.data.tester.trim()));
         }
@@ -263,7 +263,7 @@ impl FeedbackUi {
     /// Save the report next to the user's other files and return where.
     pub fn export(&self, about: &str) -> std::io::Result<PathBuf> {
         let dir = dirs::desktop_dir().filter(|d| d.is_dir()).or_else(dirs::download_dir).or_else(dirs::home_dir).unwrap_or_else(std::env::temp_dir);
-        let name = format!("sift-test-notes-{}.md", chrono::Local::now().format("%Y-%m-%d-%H%M"));
+        let name = format!("trees-test-notes-{}.md", chrono::Local::now().format("%Y-%m-%d-%H%M"));
         let p = dir.join(name);
         std::fs::write(&p, self.report(about))?;
         Ok(p)
@@ -336,7 +336,7 @@ impl FeedbackUi {
                     });
                     let hint = match self.draft_kind {
                         NoteKind::Bug => "What happened, and what did you expect?",
-                        NoteKind::Request => "What should sift do?",
+                        NoteKind::Request => "What should trees do?",
                         NoteKind::Idea => "Anything else",
                     };
                     ui.add(egui::TextEdit::multiline(&mut self.draft).hint_text(hint).desired_rows(2).desired_width(f32::INFINITY));
@@ -396,7 +396,7 @@ impl FeedbackUi {
                     }
                     Page::Notes => {
                         if self.data.notes.is_empty() {
-                            ui.label(RichText::new("No notes yet. Add one above, or press F1 anywhere in sift.").color(th.text_faint));
+                            ui.label(RichText::new("No notes yet. Add one above, or press F1 anywhere in trees.").color(th.text_faint));
                         }
                         let mut remove = None;
                         for (i, n) in self.data.notes.iter_mut().enumerate().rev() {
@@ -448,7 +448,7 @@ impl FeedbackUi {
                         ctx.copy_text(self.report(about));
                         self.status = Some("Report copied".into());
                     }
-                    if ui.button("Open as GitHub issue").on_hover_text("Needs a GitHub account with access to the sift repo").clicked() {
+                    if ui.button("Open as GitHub issue").on_hover_text("Needs a GitHub account with access to the trees repo").clicked() {
                         self.save();
                         out = Some(Out::Url(self.issue_url(about)));
                     }
@@ -502,7 +502,7 @@ mod tests {
         f.data.results.insert("hover".into(), ItemResult { verdict: Verdict::Broken, note: "stutters on 4K".into() });
         f.data.results.insert("menu".into(), ItemResult { verdict: Verdict::Works, note: String::new() });
         f.add_note(NoteKind::Request, "Add a gallery view".into(), "C:\\Videos".into(), 0.0);
-        let r = f.report("sift 0.1.0");
+        let r = f.report("trees 0.1.0");
         assert!(r.contains("Tester: J"));
         assert!(r.contains("❌ broken: Rest the mouse"));
         assert!(r.contains("> stutters on 4K"));

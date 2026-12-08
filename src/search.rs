@@ -362,7 +362,7 @@ mod tests {
 
     #[test]
     fn finds_files_deep_and_reuses_the_walk() {
-        let d = std::env::temp_dir().join(format!("sift-search-{}", std::process::id()));
+        let d = std::env::temp_dir().join(format!("trees-search-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(d.join("a/b/c")).unwrap();
         std::fs::write(d.join("a/b/c/Needle one.txt"), "x").unwrap();

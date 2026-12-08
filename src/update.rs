@@ -1,17 +1,17 @@
-//! sift's updater, trimmed from scrub's (`crates/scrub/src/update.rs`):
-//! finds the newest release of Gabriel-is/sift on GitHub, downloads the
-//! installer, checks it, and installs it when sift closes (automatically,
+//! trees' updater, trimmed from scrub's (`crates/scrub/src/update.rs`):
+//! finds the newest release of Gabriel-is/trees on GitHub, downloads the
+//! installer, checks it, and installs it when trees closes (automatically,
 //! or right away with "Restart to update").
 //!
 //! - A release is offered only when complete: not a draft, an X.Y.Z tag,
-//!   `sift-X.Y.Z-windows-x64-setup.exe` fully uploaded. Never a downgrade.
+//!   `trees-X.Y.Z-windows-x64-setup.exe` fully uploaded. Never a downgrade.
 //! - HTTPS to GitHub's hosts only, every redirect hop checked; the file must
 //!   be exactly the listed size and match `<installer>.sha256` when the
 //!   release has one, else it's thrown away.
-//! - Installing (Windows): a copy of sift.exe in the temp folder (the helper)
-//!   waits for sift to exit, runs the Inno installer silently, then starts
-//!   the new sift if asked. A per-user install needs no admin prompt.
-//! - Only installed copies (the installer's unins000.exe beside sift.exe)
+//! - Installing (Windows): a copy of trees.exe in the temp folder (the helper)
+//!   waits for trees to exit, runs the Inno installer silently, then starts
+//!   the new trees if asked. A per-user install needs no admin prompt.
+//! - Only installed copies (the installer's unins000.exe beside trees.exe)
 //!   update themselves; the zip build just says a new version is out.
 
 use std::io::Read;
@@ -21,11 +21,11 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-pub const RELEASES_API: &str = "https://api.github.com/repos/Gabriel-is/sift/releases?per_page=20";
-pub const RELEASES_PAGE: &str = "https://github.com/Gabriel-is/sift/releases";
+pub const RELEASES_API: &str = "https://api.github.com/repos/Gabriel-is/trees/releases?per_page=20";
+pub const RELEASES_PAGE: &str = "https://github.com/Gabriel-is/trees/releases";
 /// First automatic check this long after the last one (across restarts)...
 pub const MIN_GAP: u64 = 60 * 60;
-/// ...then one every this often while sift stays open.
+/// ...then one every this often while trees stays open.
 pub const EVERY: u64 = 6 * 60 * 60;
 const HOSTS: &[&str] = &["github.com", "api.github.com", "objects.githubusercontent.com", "release-assets.githubusercontent.com"];
 
@@ -56,11 +56,11 @@ impl std::fmt::Display for Version {
 }
 
 pub fn current() -> Version {
-    std::env::var("SIFT_UPDATE_PRETEND_VERSION").ok().and_then(|v| Version::parse(&v)).or_else(|| Version::parse(env!("CARGO_PKG_VERSION"))).unwrap_or_default()
+    std::env::var("TREES_UPDATE_PRETEND_VERSION").ok().and_then(|v| Version::parse(&v)).or_else(|| Version::parse(env!("CARGO_PKG_VERSION"))).unwrap_or_default()
 }
 
 pub fn installer_name(v: Version) -> String {
-    format!("sift-{v}-windows-x64-setup.exe")
+    format!("trees-{v}-windows-x64-setup.exe")
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -171,7 +171,7 @@ fn get(url: &str) -> Result<ureq::Response, String> {
         .redirects(0)
         .timeout_connect(Duration::from_secs(15))
         .timeout_read(Duration::from_secs(60))
-        .user_agent(concat!("sift-updater/", env!("CARGO_PKG_VERSION")))
+        .user_agent(concat!("trees-updater/", env!("CARGO_PKG_VERSION")))
         .build();
     let mut url = url.to_string();
     for _ in 0..6 {
@@ -194,7 +194,7 @@ fn get(url: &str) -> Result<ureq::Response, String> {
 }
 
 pub fn work_dir() -> PathBuf {
-    std::env::temp_dir().join("sift-update")
+    std::env::temp_dir().join("trees-update")
 }
 
 /// Copy `reader` to `dest`: exactly `size` bytes and (when given) SHA-256
@@ -281,7 +281,7 @@ pub enum Phase {
     /// Newer release found (not downloaded: zip copy, or auto updates off).
     Available,
     Downloading(u64, u64),
-    /// Downloaded and checked; installs when sift closes.
+    /// Downloaded and checked; installs when trees closes.
     Ready,
     Failed(String),
 }
@@ -405,7 +405,7 @@ fn under_program_files(dir: &Path) -> bool {
     })
 }
 
-/// Install the ready update when sift closes; `relaunch` starts the new sift.
+/// Install the ready update when trees closes; `relaunch` starts the new trees.
 pub fn install_on_exit(relaunch: bool) {
     *INSTALL_ON_EXIT.lock().unwrap() = Some(relaunch);
 }
@@ -432,7 +432,7 @@ pub fn on_exit(auto: bool) {
 
 pub const HELPER_FLAG: &str = "--apply-update";
 
-/// `sift --apply-update <installer> <pid> <all|user> <version> [<relaunch exe>]`.
+/// `trees --apply-update <installer> <pid> <all|user> <version> [<relaunch exe>]`.
 /// True when this process was the helper (main then exits).
 pub fn helper_main() -> bool {
     let args: Vec<String> = std::env::args().collect();
@@ -483,7 +483,7 @@ mod win {
         let all = exe.parent().is_some_and(under_program_files);
         let dir = work_dir();
         std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-        let helper = dir.join("sift-update-helper.exe");
+        let helper = dir.join("trees-update-helper.exe");
         std::fs::copy(&exe, &helper).map_err(|e| e.to_string())?;
         let mut args = vec![HELPER_FLAG.to_string(), installer.to_string_lossy().into(), std::process::id().to_string(), if all { "all" } else { "user" }.into(), v.to_string()];
         if relaunch {
@@ -540,7 +540,7 @@ mod tests {
     use serde_json::json;
 
     fn rel(tag: &str, pre: bool, files: &[(&str, &str)]) -> serde_json::Value {
-        json!({"tag_name": tag, "prerelease": pre, "draft": false, "html_url": "https://github.com/Gabriel-is/sift/releases/x",
+        json!({"tag_name": tag, "prerelease": pre, "draft": false, "html_url": "https://github.com/Gabriel-is/trees/releases/x",
             "assets": files.iter().map(|(n, st)| json!({"name": n, "size": 10, "state": st, "browser_download_url": format!("https://github.com/d/{n}")})).collect::<Vec<_>>()})
     }
 
@@ -550,10 +550,10 @@ mod tests {
         assert_eq!(Version::parse("0.2"), None);
         assert_eq!(Version::parse("0.2.0-beta"), None);
         let list = json!([
-            rel("v0.3.0", true, &[("sift-0.3.0-windows-x64-setup.exe", "uploaded")]),
-            rel("v0.2.5", false, &[("sift-0.2.5-windows-x64-setup.exe", "uploaded"), ("sift-0.2.5-windows-x64-setup.exe.sha256", "uploaded")]),
-            rel("v0.4.0", false, &[("sift-0.4.0-windows-x64-setup.exe", "uploaded"), ("sift-0.4.0-windows-x64-setup.exe.sha256", "new")]),
-            rel("v0.5.0", false, &[("sift-0.5.0-windows-x64.zip", "uploaded")]),
+            rel("v0.3.0", true, &[("trees-0.3.0-windows-x64-setup.exe", "uploaded")]),
+            rel("v0.2.5", false, &[("trees-0.2.5-windows-x64-setup.exe", "uploaded"), ("trees-0.2.5-windows-x64-setup.exe.sha256", "uploaded")]),
+            rel("v0.4.0", false, &[("trees-0.4.0-windows-x64-setup.exe", "uploaded"), ("trees-0.4.0-windows-x64-setup.exe.sha256", "new")]),
+            rel("v0.5.0", false, &[("trees-0.5.0-windows-x64.zip", "uploaded")]),
         ]);
         let l = parse_releases(&list.to_string()).unwrap();
         // 0.4.0 is still uploading its checksum, 0.5.0 has no installer.
@@ -568,7 +568,7 @@ mod tests {
     #[test]
     fn checksums_and_urls() {
         let h = "a".repeat(64);
-        assert_eq!(parse_sha256(&format!("{h}  sift.exe\n{}  other\n", "b".repeat(64)), "sift.exe"), Some(h.clone()));
+        assert_eq!(parse_sha256(&format!("{h}  trees.exe\n{}  other\n", "b".repeat(64)), "trees.exe"), Some(h.clone()));
         assert_eq!(parse_sha256(&h.to_uppercase(), "x"), Some(h.clone()));
         assert!(allowed_url("https://objects.githubusercontent.com/x"));
         assert!(!allowed_url("http://github.com/x"));
@@ -578,7 +578,7 @@ mod tests {
 
     #[test]
     fn save_checked_insists_on_size_and_hash() {
-        let d = std::env::temp_dir().join(format!("sift-upd-{}", std::process::id()));
+        let d = std::env::temp_dir().join(format!("trees-upd-{}", std::process::id()));
         std::fs::create_dir_all(&d).unwrap();
         let f = d.join("x.exe");
         let sum = "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"; // "hello"

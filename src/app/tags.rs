@@ -134,7 +134,7 @@ impl LabelsUi {
     pub fn open_picker(&mut self, paths: &[PathBuf], pos: egui::Pos2) -> Result<(), String> {
         let Some(db) = &self.db else { return Err(self.error.clone().unwrap_or_else(|| "The shared labels store isn't open.".into())) };
         if db.read_only() {
-            return Err("A newer scrub changed the labels store's format; update sift to edit tags.".into());
+            return Err("A newer scrub changed the labels store's format; update trees to edit tags.".into());
         }
         let mut items = Vec::new();
         let mut have: HashMap<i64, usize> = HashMap::new();

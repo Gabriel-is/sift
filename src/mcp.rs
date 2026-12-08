@@ -1,8 +1,8 @@
-//! `sift --mcp`: an MCP server on stdin/stdout, so Claude (Claude Code,
-//! Claude Desktop) can use sift's fast search, folder listings and disk
+//! `trees --mcp`: an MCP server on stdin/stdout, so Claude (Claude Code,
+//! Claude Desktop) can use trees' fast search, folder listings and disk
 //! analysis as tools. Register it once:
 //!
-//!   claude mcp add sift -- "C:\path\to\sift.exe" --mcp
+//!   claude mcp add trees -- "C:\path\to\trees.exe" --mcp
 //!
 //! Newline-delimited JSON-RPC 2.0, as MCP's stdio transport specifies. Only
 //! reads: no tool here moves, renames or deletes anything.
@@ -51,8 +51,8 @@ pub fn handle(msg: &Value) -> Option<Value> {
             Ok(json!({
                 "protocolVersion": asked,
                 "capabilities": {"tools": {}},
-                "serverInfo": {"name": "sift", "version": env!("CARGO_PKG_VERSION")},
-                "instructions": "sift is the user's file explorer. Use these tools to find files fast (search_files searches every drive), list folders, and see what's using disk space. They only read; they never change files."
+                "serverInfo": {"name": "trees", "version": env!("CARGO_PKG_VERSION")},
+                "instructions": "trees is the user's file explorer. Use these tools to find files fast (search_files searches every drive), list folders, and see what's using disk space. They only read; they never change files."
             }))
         }
         "ping" => Ok(json!({})),
@@ -101,7 +101,7 @@ fn tools() -> Value {
         },
         {
             "name": "disk_usage",
-            "description": "What's using space in a folder or drive: biggest subfolders, space by file type, largest files and cleanup ideas (duplicates, build junk, old downloads). Uses sift's saved scan when there is one; otherwise scans (a whole drive takes ~10-60 s).",
+            "description": "What's using space in a folder or drive: biggest subfolders, space by file type, largest files and cleanup ideas (duplicates, build junk, old downloads). Uses trees' saved scan when there is one; otherwise scans (a whole drive takes ~10-60 s).",
             "inputSchema": {"type": "object", "properties": {
                 "path": {"type": "string", "description": "Folder or drive, e.g. C:\\\\ or C:\\\\Users\\\\me"},
                 "rescan": {"type": "boolean", "description": "Ignore the saved scan"}
@@ -312,7 +312,7 @@ mod tests {
     fn handshake_and_tool_list() {
         let r = handle(&json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-03-26"}})).unwrap();
         assert_eq!(r["result"]["protocolVersion"], "2025-03-26");
-        assert_eq!(r["result"]["serverInfo"]["name"], "sift");
+        assert_eq!(r["result"]["serverInfo"]["name"], "trees");
         assert!(handle(&json!({"jsonrpc": "2.0", "method": "notifications/initialized"})).is_none());
         let r = handle(&json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})).unwrap();
         let names: Vec<_> = r["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap().to_string()).collect();
@@ -323,7 +323,7 @@ mod tests {
 
     #[test]
     fn tools_answer() {
-        let d = std::env::temp_dir().join(format!("sift-mcp-{}", std::process::id()));
+        let d = std::env::temp_dir().join(format!("trees-mcp-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(d.join("sub")).unwrap();
         std::fs::write(d.join("sub/report 2024.pdf"), vec![0u8; 2048]).unwrap();

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Cross-builds sift.exe on Linux (mingw) and zips it with libmpv into
-# dist/sift-<version>-windows-x64.zip, ready to hand to a tester.
+# Cross-builds trees.exe on Linux (mingw) and zips it with libmpv into
+# dist/trees-<version>-windows-x64.zip, ready to hand to a tester.
 # Needs: rustup target x86_64-pc-windows-gnu, mingw-w64, curl, unzip, zip.
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -16,10 +16,10 @@ if [ ! -f "$MPV_ZIP" ]; then
 fi
 echo "$MPV_SHA  $MPV_ZIP" | sha256sum -c -
 
-OUT=dist/sift-$VERSION-windows-x64
+OUT=dist/trees-$VERSION-windows-x64
 rm -rf "$OUT" "$OUT.zip"
 mkdir -p "$OUT"
-cp target/x86_64-pc-windows-gnu/release/sift.exe "$OUT/"
+cp target/x86_64-pc-windows-gnu/release/trees.exe "$OUT/"
 unzip -q -j "$MPV_ZIP" libmpv-2.dll LICENSE.LGPL -d "$OUT"
 mv "$OUT/LICENSE.LGPL" "$OUT/libmpv-LICENSE.LGPL.txt"
 cp docs/TESTING.md "$OUT/READ ME FIRST.md"

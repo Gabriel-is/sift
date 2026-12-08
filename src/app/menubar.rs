@@ -4,7 +4,7 @@
 
 use super::*;
 
-const REPO: &str = "https://github.com/Gabriel-is/sift";
+const REPO: &str = "https://github.com/Gabriel-is/trees";
 
 /// Every shortcut, grouped, for the Help window (and kept next to the
 /// menu so the two don't drift).
@@ -288,16 +288,16 @@ impl App {
                     let p = self.tab_ref().selected_paths();
                     self.actions.push(Action::AskClaude(p));
                 }
-                if item(ui, true, "Connect sift to Claude (MCP)…", "") {
+                if item(ui, true, "Connect trees to Claude (MCP)…", "") {
                     ctx_copy_mcp(ui.ctx());
-                    self.toast("Copied. Paste it in a terminal: Claude Code can then use sift's search and disk tools.");
+                    self.toast("Copied. Paste it in a terminal: Claude Code can then use trees' search and disk tools.");
                 }
                 ui.separator();
                 if item(ui, true, &format!("Check for updates (this is {})", crate::update::current()), "") {
                     crate::update::start_check(self.settings.update_prerelease, self.settings.auto_update || crate::update::can_install(), true, ctx.clone());
                 }
                 let mut auto = self.settings.auto_update;
-                if ui.checkbox(&mut auto, "Install updates automatically").on_hover_text("Downloads new versions in the background and installs them when you close sift").changed() {
+                if ui.checkbox(&mut auto, "Install updates automatically").on_hover_text("Downloads new versions in the background and installs them when you close trees").changed() {
                     self.settings.auto_update = auto;
                     self.save_soon();
                 }
@@ -316,7 +316,7 @@ impl App {
                     self.feedback.open = true;
                 }
                 if item(ui, true, "Report a problem…", "") {
-                    let url = format!("{REPO}/issues/new?title=&body={}", crate::feedback::urlencode(&format!("sift {} on {}\n\n", crate::update::current(), std::env::consts::OS)));
+                    let url = format!("{REPO}/issues/new?title=&body={}", crate::feedback::urlencode(&format!("trees {} on {}\n\n", crate::update::current(), std::env::consts::OS)));
                     ctx.open_url(egui::OpenUrl::new_tab(url));
                 }
                 if item(ui, true, "What's new", "") {
@@ -331,7 +331,7 @@ impl App {
                     ui.label(RichText::new(truncate(e, 160)).color(th.text_faint).small());
                 }
                 ui.separator();
-                ui.label(RichText::new(format!("sift {}", crate::update::current())).color(th.text_weak));
+                ui.label(RichText::new(format!("trees {}", crate::update::current())).color(th.text_weak));
             });
         });
     }
@@ -368,12 +368,12 @@ impl App {
         if self.help.credits {
             let mut open = true;
             egui::Window::new("Credits & licenses").open(&mut open).collapsible(false).default_width(440.0).show(ctx, |ui| {
-                ui.label(format!("sift {}, by Gabriel-is.", crate::update::current()));
+                ui.label(format!("trees {}, by Gabriel-is.", crate::update::current()));
                 ui.hyperlink(REPO);
                 ui.add_space(8.0);
                 ui.label("Built with egui/eframe (MIT/Apache-2.0), rayon, image, trash, notify, sysinfo and other Rust crates under MIT/Apache-2.0 licenses.");
                 ui.add_space(4.0);
-                ui.label("Video and audio previews use libmpv (LGPL-2.1+), loaded at run time from libmpv-2.dll next to sift.exe; its license ships beside it as libmpv-LICENSE.LGPL.txt. Replacing that DLL with your own build works.");
+                ui.label("Video and audio previews use libmpv (LGPL-2.1+), loaded at run time from libmpv-2.dll next to trees.exe; its license ships beside it as libmpv-LICENSE.LGPL.txt. Replacing that DLL with your own build works.");
                 ui.add_space(4.0);
                 ui.label("Themes include scrub's skins.");
             });

@@ -1,13 +1,13 @@
 //! The toBe shared label store (`labels.db`), shared with scrub.
 //!
-//! scrub owns the schema and is the only app that migrates it. Sift creates the
+//! scrub owns the schema and is the only app that migrates it. Trees creates the
 //! db only when it is missing (v1 DDL) and opens it read-only when its version
 //! is newer than [`KNOWN_VERSION`]. Spec: scrub's `shared-store-v1.md`.
 //!
 //! Private (PIN-gated) content never reaches this db; scrub filters it, and
-//! Sift has no way to see gated items, so it never writes them either.
+//! Trees has no way to see gated items, so it never writes them either.
 //!
-//! Faces are read-only here: scrub detects and names them; Sift shows who is in
+//! Faces are read-only here: scrub detects and names them; Trees shows who is in
 //! a file and finds files by person.
 
 use std::fs::File;
@@ -228,7 +228,7 @@ impl Labels {
     }
 
     fn writable(&self) -> Result<()> {
-        anyhow::ensure!(!self.read_only, "labels.db is a newer version; sift opened it read-only");
+        anyhow::ensure!(!self.read_only, "labels.db is a newer version; trees opened it read-only");
         Ok(())
     }
 
@@ -406,7 +406,7 @@ impl Labels {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
-    /// Paths sift has seen for a content hash (from path_cache; may be stale, check existence).
+    /// Paths trees has seen for a content hash (from path_cache; may be stale, check existence).
     pub fn paths_for(&self, h: &str) -> Result<Vec<String>> {
         let mut st = self.conn.prepare("SELECT path FROM path_cache WHERE h=?1 ORDER BY seen DESC")?;
         let rows = st.query_map(params![h], |r| r.get(0))?;
@@ -477,7 +477,7 @@ mod tests {
     use super::*;
 
     fn tmp(name: &str) -> PathBuf {
-        let d = std::env::temp_dir().join(format!("sift-labels-{name}-{}", std::process::id()));
+        let d = std::env::temp_dir().join(format!("trees-labels-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d
@@ -650,12 +650,12 @@ mod tests {
 
 
     /// Fills a store for a look at the UI by hand:
-    /// `SIFT_SEED_DB=F:\x\labels.db SIFT_SEED_FILES=F:\some\folder cargo test seed_demo_store -- --ignored`
+    /// `TREES_SEED_DB=F:\x\labels.db TREES_SEED_FILES=F:\some\folder cargo test seed_demo_store -- --ignored`
     #[test]
     #[ignore]
     fn seed_demo_store() {
-        let db = PathBuf::from(std::env::var("SIFT_SEED_DB").unwrap());
-        let dir = PathBuf::from(std::env::var("SIFT_SEED_FILES").unwrap());
+        let db = PathBuf::from(std::env::var("TREES_SEED_DB").unwrap());
+        let dir = PathBuf::from(std::env::var("TREES_SEED_FILES").unwrap());
         let l = Labels::open_at(&db).unwrap();
         let tags: Vec<i64> = ["Beach", "Kyiv", "Work"].iter().map(|t| l.ensure_tag(t).unwrap()).collect();
         let files: Vec<PathBuf> = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.path()).filter(|p| p.is_file()).take(6).collect();

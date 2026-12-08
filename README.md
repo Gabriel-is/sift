@@ -1,8 +1,8 @@
-# sift
+# trees
 
 A file explorer for Windows with live video previews and a disk-space map.
 
-sift does the everyday Explorer jobs (browse, tabs, copy/move/rename/delete
+trees does the everyday Explorer jobs (browse, tabs, copy/move/rename/delete
 with undo, the real right-click menu with every shell extension, Properties,
 Open with, search, drag and drop with Explorer) and adds:
 
@@ -26,14 +26,14 @@ Open with, search, drag and drop with Explorer) and adds:
   a group ("Work", "Videos") and reopen them all with one click.
 - **Claude**: right-click → Ask Claude about this opens a Claude session
   already told what the file is (Claude Code in that folder if installed,
-  else claude.ai). `sift --mcp` is an MCP server, so Claude can use sift's
-  search and disk analysis: `claude mcp add sift -- "C:\path\to\sift.exe" --mcp`
-  (Tools → Connect sift to Claude copies that line).
-- **Install and updates**: `sift-X.Y.Z-windows-x64-setup.exe` installs per
-  user (no admin), adds Start menu, "Open in sift" on folders, and an
+  else claude.ai). `trees --mcp` is an MCP server, so Claude can use trees'
+  search and disk analysis: `claude mcp add trees -- "C:\path\to\trees.exe" --mcp`
+  (Tools → Connect trees to Claude copies that line).
+- **Install and updates**: `trees-X.Y.Z-windows-x64-setup.exe` installs per
+  user (no admin), adds Start menu, "Open in trees" on folders, and an
   optional desktop icon. Installed copies check GitHub releases, download
   the next setup in the background, verify its SHA-256, and install it when
-  sift closes (Tools → Install updates automatically).
+  trees closes (Tools → Install updates automatically).
 - **Menus**: File, Edit, View, Go, Tools, Help along the top, every item
   with its shortcut; Help → Keyboard shortcuts (Ctrl+/) lists them all.
 - **Test & feedback** (F1): a built-in checklist and notes, exported as a
@@ -54,9 +54,9 @@ cargo test
 ```
 
 Rust + [egui](https://github.com/emilk/egui) (OpenGL). Video comes from
-[libmpv](https://mpv.io), loaded at runtime: without it sift still runs, just
+[libmpv](https://mpv.io), loaded at runtime: without it trees still runs, just
 without video previews. On Linux install `libmpv2` (Debian/Ubuntu); the Windows
-zip ships mpv's official LGPL build next to `sift.exe`.
+zip ships mpv's official LGPL build next to `trees.exe`.
 
 Linux runs today for development (no native shell menu or Explorer
 thumbnails there yet); Windows is the target.
@@ -67,7 +67,7 @@ thumbnails there yet); Windows is the target.
 |---|---|
 | `src/app/menubar.rs` | The menu bar, keyboard shortcuts and credits windows |
 | `src/update.rs` | Update checks, download + SHA-256 check, install on exit |
-| `installer/sift.iss` | Inno Setup script (CI builds the setup .exe) |
+| `installer/trees.iss` | Inno Setup script (CI builds the setup .exe) |
 | `src/app.rs` | window, toolbar, sidebar, tabs, keyboard, actions |
 | `src/browser.rs` | thumbnail grid, details list, preview pane, info card |
 | `src/tab.rs` | per-tab state: listing, selection, history, search, watcher |
@@ -77,7 +77,7 @@ thumbnails there yet); Windows is the target.
 | `src/thumbs.rs` | thumbnail workers and cache |
 | `src/space/` | disk scan, categories, history, cleanup tips, their screens |
 | `src/search.rs` | parallel walk + in-memory name index behind search and libraries |
-| `src/mcp.rs` | `sift --mcp`: MCP server (search, folders, file info, disk usage) |
+| `src/mcp.rs` | `trees --mcp`: MCP server (search, folders, file info, disk usage) |
 | `src/claude.rs` | Ask Claude about this |
 | `src/theme.rs` | themes and skins |
 | `src/feedback.rs` | the Test & feedback window |

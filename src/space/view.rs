@@ -555,7 +555,7 @@ Shift+click reads everything again.");
                     ui.label(RichText::new(format!("{}: {}{}", ago(*at), if *ch >= 0 { "+" } else { "−" }, human_size(ch.unsigned_abs()))).color(th.text_weak).small());
                 }
             } else {
-                ui.label(RichText::new("sift notes every drive's used space once an hour while it's open; this line fills in over the coming days.").color(th.text_faint));
+                ui.label(RichText::new("trees notes every drive's used space once an hour while it's open; this line fills in over the coming days.").color(th.text_faint));
             }
         });
     }

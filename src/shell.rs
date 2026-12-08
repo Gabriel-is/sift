@@ -15,16 +15,16 @@ use anyhow::{anyhow, Result};
 pub enum MenuOutcome {
     /// The shell ran the command itself (open, cut, share, 7-Zip, ...).
     Done(String),
-    /// The user picked Rename: sift renames in place.
+    /// The user picked Rename: trees renames in place.
     Rename,
-    /// The user picked Delete: sift recycles (so Undo works).
+    /// The user picked Delete: trees recycles (so Undo works).
     Delete,
     Cancelled,
-    /// sift's own item at the top of the menu.
+    /// trees' own item at the top of the menu.
     AskClaude,
-    /// sift's "Tags…" item: open the tag picker.
+    /// trees' "Tags…" item: open the tag picker.
     Tags,
-    /// No native menu here; show sift's own.
+    /// No native menu here; show trees' own.
     Unsupported,
 }
 
@@ -120,7 +120,7 @@ pub fn open_recycle_bin() -> Result<()> {
     }
 }
 
-/// Where the trash's files are, if sift can browse it directly (Linux).
+/// Where the trash's files are, if trees can browse it directly (Linux).
 pub fn trash_folder() -> Option<PathBuf> {
     if cfg!(windows) {
         None
@@ -449,7 +449,7 @@ mod win {
                 let _ = DestroyMenu(menu);
                 return MenuOutcome::Unsupported;
             }
-            // sift's own items go first, above the shell's.
+            // trees' own items go first, above the shell's.
             const ASK_CLAUDE: u32 = 0x8001;
             const TAGS: u32 = 0x8002;
             if background.is_none() {

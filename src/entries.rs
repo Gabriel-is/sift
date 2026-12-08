@@ -547,7 +547,7 @@ mod tests {
 
     #[test]
     fn unique_names_count_up() {
-        let d = std::env::temp_dir().join(format!("sift-uniq-{}", std::process::id()));
+        let d = std::env::temp_dir().join(format!("trees-uniq-{}", std::process::id()));
         std::fs::create_dir_all(&d).unwrap();
         std::fs::write(d.join("a.txt"), "").unwrap();
         assert_eq!(unique_name(&d, "a.txt"), d.join("a (2).txt"));
@@ -573,8 +573,8 @@ mod tests {
 
     #[test]
     fn typed_paths_expand() {
-        std::env::set_var("SIFT_TEST_DIR", "/tmp/x");
-        assert_eq!(resolve_typed_path("%SIFT_TEST_DIR%/y", Path::new("/")), PathBuf::from("/tmp/x/y"));
+        std::env::set_var("TREES_TEST_DIR", "/tmp/x");
+        assert_eq!(resolve_typed_path("%TREES_TEST_DIR%/y", Path::new("/")), PathBuf::from("/tmp/x/y"));
         assert_eq!(resolve_typed_path("sub", Path::new("/base")), PathBuf::from("/base/sub"));
         assert_eq!(resolve_typed_path("100% done", Path::new("/b")), PathBuf::from("/b/100% done"));
     }
@@ -589,7 +589,7 @@ mod tests {
 
     #[test]
     fn list_dir_reads_entries() {
-        let d = std::env::temp_dir().join(format!("sift-list-{}", std::process::id()));
+        let d = std::env::temp_dir().join(format!("trees-list-{}", std::process::id()));
         std::fs::create_dir_all(d.join("sub")).unwrap();
         std::fs::write(d.join("v.mp4"), b"1234").unwrap();
         let mut v = list_dir(&d).unwrap();

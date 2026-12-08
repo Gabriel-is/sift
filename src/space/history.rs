@@ -1,7 +1,7 @@
 //! Storage over time: a compact snapshot after every scan, plus a small
-//! sample of every drive's used space each time sift runs (hourly while it's
+//! sample of every drive's used space each time trees runs (hourly while it's
 //! open), so the "Over time" tab has a line even before the second scan.
-//! Both are JSON lines in sift's config folder.
+//! Both are JSON lines in trees' config folder.
 
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
@@ -265,7 +265,7 @@ mod tests {
 
     #[test]
     fn snapshots_round_trip_per_root() {
-        let dir = std::env::temp_dir().join(format!("sift-hist-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("trees-hist-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         let mut s = snap(5, &[("video", 1)], &[]);
         s.root = root_key(Path::new("/data/"));
