@@ -255,7 +255,8 @@ pub fn classify(m: Markers, types: &[TypeShare]) -> FolderKind {
     }
     let files: u64 = types.iter().map(|t| t.files).sum();
     let bytes: u64 = types.iter().map(|t| t.bytes).sum();
-    if files == 0 {
+    // A handful of files says little (one config.toml isn't a code project).
+    if files < 5 {
         return FolderKind::Generic;
     }
     let share = |k: Kind, by_bytes: bool| {
@@ -752,8 +753,10 @@ pub mod tests {
         assert_eq!(classify(none, &[ts(Kind::Audio, 12, 100), ts(Kind::Image, 1, 1)]), FolderKind::Music);
         assert_eq!(classify(none, &[ts(Kind::Code, 50, 100), ts(Kind::Other, 40, 100)]), FolderKind::Code);
         assert_eq!(classify(none, &[ts(Kind::Document, 6, 100), ts(Kind::Other, 4, 100)]), FolderKind::Docs);
+        assert_eq!(classify(none, &[ts(Kind::Audio, 5, 100)]), FolderKind::Music);
         assert_eq!(classify(none, &[ts(Kind::Other, 6, 100), ts(Kind::Image, 4, 100)]), FolderKind::Generic);
         assert_eq!(classify(none, &[]), FolderKind::Generic);
+        assert_eq!(classify(none, &[ts(Kind::Code, 1, 100)]), FolderKind::Generic, "one file isn't a mix");
     }
 
     #[test]

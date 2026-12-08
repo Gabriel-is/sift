@@ -314,7 +314,8 @@ impl App {
         let n = self.tab_ref().visible.len();
         let rows = n.div_ceil(cols);
         // The folder we're in, for the "share of this folder" bar on faces.
-        let parent_bytes = self.current_summary().map(|(_, s)| s.bytes);
+        // Only when its total is known: a share of a partial count misleads.
+        let parent_bytes = self.current_summary().filter(|(_, s)| !s.partial || s.from_scan).map(|(_, s)| s.bytes);
         let total_h = rows as f32 * rh + 8.0;
         let ppp = ctx.pixels_per_point();
         self.hover_px = (((cw - GAP) * ppp) as i32, (((cw - GAP) * 9.0 / 16.0) * ppp) as i32);

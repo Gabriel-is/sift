@@ -14,7 +14,7 @@ use std::path::{Component, Path, PathBuf};
 use eframe::egui::{self, pos2, vec2, Align2, Color32, CornerRadius, FontId, Painter, Rect, Stroke, TextureId, Vec2};
 use serde::{Deserialize, Serialize};
 
-use crate::entries::{human_size, Kind};
+use crate::entries::human_size;
 use crate::folderinfo::{self, FolderKind, Summary};
 use crate::theme::Theme;
 
@@ -466,6 +466,7 @@ pub fn deck_editor(ui: &mut egui::Ui, id: impl std::hash::Hash, deck: &mut Vec<F
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::entries::Kind;
 
     fn rule(p: &str, reach: Reach, faces: &[Face]) -> DeckRule {
         DeckRule { path: PathBuf::from(p), reach, faces: faces.to_vec() }
