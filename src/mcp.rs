@@ -549,7 +549,8 @@ mod tests {
         let d = std::env::temp_dir().join(format!("trees-mcp-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
-        d
+        // Long names: CI's temp folder is an 8.3 short path (RUNNER~1).
+        crate::labels::real_path(&d).unwrap_or(d)
     }
 
     /// The JSON envelope at the end of a "both" answer.
@@ -601,7 +602,11 @@ mod tests {
         let j: Value = serde_json::from_str(&out).unwrap();
         assert_eq!(j["kind"], "tree_map");
         let tree = &j["data"]["tree"];
+        // Scans count space used on disk: exact on Windows, whole blocks elsewhere.
+        #[cfg(windows)]
         assert_eq!(tree["bytes"], 13000);
+        #[cfg(not(windows))]
+        assert!(tree["bytes"].as_u64().unwrap() >= 13000, "{tree}");
         assert_eq!(tree["children"][0]["name"], "a", "{tree}");
         assert!(tree["children"][0].get("children").is_none(), "depth 1 stops there");
         let text = call_with("tree_map", &json!({"path": d, "depth": 3, "format": "text", "rescan": true}), &env).unwrap();
