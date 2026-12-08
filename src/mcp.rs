@@ -77,7 +77,7 @@ fn tools() -> Value {
     json!([
         {
             "name": "search_files",
-            "description": "Find files and folders by name on every drive (or below one folder). Words must all appear in the name; * and ? are wildcards (*.mkv). Or pass kind to list every video/audio/image/document. Fast: names are kept in memory after the first walk.",
+            "description": "Find files and folders by name on every drive (or below one folder). Words must all appear in the name; * and ? are wildcards (*.mkv); \"quoted phrases\" and -word work. Filters can go in the query too: type:video|image|audio|doc|code|archive, ext:mp4, size:>1gb or size:<10mb, modified:<7d or modified:2026, in:<folder name>. Or pass kind to list every video/audio/image/document. Fast: names are kept in memory after the first walk.",
             "inputSchema": {"type": "object", "properties": {
                 "query": {"type": "string", "description": "Words in the name, e.g. \"tax 2024\" or \"*.pdf\""},
                 "kind": {"type": "string", "enum": ["video", "audio", "image", "document", "archive", "app", "code"], "description": "Instead of (or with) query: files of this kind"},
@@ -106,6 +106,13 @@ fn tools() -> Value {
                 "path": {"type": "string", "description": "Folder or drive, e.g. C:\\\\ or C:\\\\Users\\\\me"},
                 "rescan": {"type": "boolean", "description": "Ignore the saved scan"}
             }, "required": ["path"]}
+        },
+        {
+            "name": "compression_estimate",
+            "description": "Estimate how much a folder (or files) would shrink if compressed: samples a few files per type (already-compressed types like video, jpg and zip are skipped), compresses the samples in memory and extrapolates. Reads only; changes nothing.",
+            "inputSchema": {"type": "object", "properties": {
+                "paths": {"type": "array", "items": {"type": "string"}, "description": "Folders and/or files"}
+            }, "required": ["paths"]}
         },
         {
             "name": "list_drives",
@@ -193,6 +200,20 @@ fn call(name: &str, a: &Value) -> Result<String, String> {
                 out.push_str(&format!("attributes:{}{}{}\n", if e.hidden { " hidden" } else { "" }, if e.readonly { " read-only" } else { "" }, if e.is_link { " link" } else { "" }));
             }
             Ok(out)
+        }
+        "compression_estimate" => {
+            let paths: Vec<PathBuf> = a.get("paths").and_then(Value::as_array).map(|v| v.iter().filter_map(Value::as_str).map(PathBuf::from).collect()).unwrap_or_default();
+            if paths.is_empty() {
+                return Err("paths is required".into());
+            }
+            let job = crate::compress::start(paths, || {});
+            let t0 = Instant::now();
+            while !job.is_done() && t0.elapsed() < Duration::from_secs(300) {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            let e = job.result().ok_or("The estimate didn't finish.")?;
+            Ok(format!("{}
+{}", e.to_text(), serde_json::to_string_pretty(&e.to_json()).unwrap_or_default()))
         }
         "disk_usage" => {
             let p = PathBuf::from(s("path").ok_or("path is required")?);
@@ -335,6 +356,11 @@ mod tests {
         assert!(text.starts_with("1 match"), "{text}");
         let r = call("file_info", json!({"path": d.join("sub")}));
         assert!(r["result"]["content"][0]["text"].as_str().unwrap().contains("1 files"));
+        let r = call("search_files", json!({"query": "type:doc size:>1kb", "folder": d}));
+        assert!(r["result"]["content"][0]["text"].as_str().unwrap().starts_with("1 match"));
+        let r = call("compression_estimate", json!({"paths": [d.join("sub")]}));
+        let text = r["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("could be saved") && text.contains("estimated_saved_bytes"), "{text}");
         let r = call("list_folder", json!({}));
         assert_eq!(r["result"]["isError"], true);
         let _ = std::fs::remove_dir_all(&d);
