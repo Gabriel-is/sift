@@ -288,6 +288,22 @@ impl App {
             estimates: HashMap::new(),
             est_window: None,
         };
+        // For captures and screenshots: open a view of the start folder
+        // (TREES_OPEN_VIEW=treemap, subtree, compress or search:<text>).
+        if let (Some(v), Some(dir)) = (std::env::var("TREES_OPEN_VIEW").ok(), app.current_dir()) {
+            match v.as_str() {
+                "treemap" => app.actions.push(Action::TreeMap(dir)),
+                "subtree" => app.actions.push(Action::Subtree(dir)),
+                "compress" => app.actions.push(Action::Compress(vec![dir])),
+                _ => {
+                    if let Some(q) = v.strip_prefix("search:") {
+                        app.tab().filter = q.to_string();
+                        app.search_due = Some(0.0);
+                        app.focus_search = true;
+                    }
+                }
+            }
+        }
         // What the last update did (the helper leaves a note).
         if let Some(o) = crate::update::take_outcome() {
             app.toast(if o.ok { format!("Updated to trees {}", o.version) } else { format!("The update to {} didn't install. {}", o.version, o.message) });

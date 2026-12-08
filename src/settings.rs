@@ -55,6 +55,30 @@ pub struct Settings {
     pub insights: bool,
     /// Insights type ring by size (else by count).
     pub insights_by_size: bool,
+    /// Tree map direction.
+    pub treemap_orient: Orient,
+    /// Tree map line style.
+    pub treemap_lines: Lines,
+}
+
+/// Which way the tree map grows: left to right, top down, or whichever
+/// fits the window and the tree best.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum Orient {
+    #[default]
+    Auto,
+    Horizontal,
+    Vertical,
+}
+
+/// How the tree map draws its lines: one smooth curve per child, or a
+/// shared trunk with a tap into each child (corners rounded or sharp).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum Lines {
+    Curved,
+    #[default]
+    Rounded,
+    Straight,
 }
 
 /// Optional columns in the details view, worked out lazily per folder.
@@ -135,6 +159,8 @@ impl Default for Settings {
             extra_sort: None,
             insights: true,
             insights_by_size: true,
+            treemap_orient: Orient::Auto,
+            treemap_lines: Lines::Rounded,
         }
     }
 }
