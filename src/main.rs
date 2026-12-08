@@ -24,12 +24,17 @@ mod shell;
 mod space;
 mod surface;
 mod tab;
+mod update;
 mod theme;
 mod thumbs;
 
 use std::path::PathBuf;
 
 fn main() -> eframe::Result<()> {
+    // The updater's helper (a temp copy of sift.exe): install, then exit.
+    if update::helper_main() {
+        return Ok(());
+    }
     // `sift --mcp`: no window, an MCP server on stdin/stdout for Claude (mcp.rs).
     if std::env::args().any(|a| a == "--mcp") {
         mcp::serve();

@@ -36,6 +36,10 @@ pub struct Settings {
     pub pinned: Vec<PathBuf>,
     /// Named sets of folders that open together as tabs ("Work", "Videos").
     pub groups: Vec<Group>,
+    /// Download updates in the background and install them when sift closes.
+    pub auto_update: bool,
+    /// Offer pre-releases too (all sift releases are pre-releases for now).
+    pub update_prerelease: bool,
     pub recent: Vec<PathBuf>,
     /// Folders open in tabs when sift closed.
     pub tabs: Vec<PathBuf>,
@@ -73,6 +77,8 @@ impl Default for Settings {
             hover_play: true,
             pinned: Vec::new(),
             groups: Vec::new(),
+            auto_update: true,
+            update_prerelease: true,
             recent: Vec::new(),
             tabs: Vec::new(),
             details_cols: [170.0, 150.0, 90.0],
