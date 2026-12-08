@@ -20,6 +20,8 @@ use crate::tab::{Location, Tab, TabView};
 use crate::theme::Theme;
 use crate::thumbs::Thumbs;
 
+mod folders;
+pub use folders::shows_face;
 mod menubar;
 mod tags;
 pub use tags::LabelQuery;
@@ -144,6 +146,9 @@ pub struct App {
     pub help: menubar::HelpWindows,
     pub img_tx: Sender<(PathBuf, Option<egui::ColorImage>)>,
     pub img_rx: Receiver<(PathBuf, Option<egui::ColorImage>)>,
+    /// Folder summaries for faces, peeks, columns and insights (folderinfo.rs).
+    pub folders: crate::folderinfo::FolderInfo,
+    pub fui: folders::FolderUi,
 }
 
 impl App {
@@ -255,6 +260,11 @@ impl App {
             help: Default::default(),
             img_tx,
             img_rx,
+            folders: {
+                let c = cc.egui_ctx.clone();
+                crate::folderinfo::FolderInfo::new(Arc::new(move || c.request_repaint()))
+            },
+            fui: Default::default(),
         };
         // What the last update did (the helper leaves a note).
         if let Some(o) = crate::update::take_outcome() {
@@ -338,6 +348,8 @@ impl App {
         while let Ok((p, n)) = self.size_rx.try_recv() {
             self.folder_sizes.insert(p, Some(n));
         }
+        let space = &self.space;
+        self.folders.poll(|p| folders::scan_facts(space, p));
         // Finished file operations: undo entry, select results, report errors.
         let mut finished = Vec::new();
         self.jobs.retain(|j| {
@@ -817,6 +829,10 @@ impl App {
                     self.help.keys = !self.help.keys;
                     continue;
                 }
+                (Key::I, true, false, _) => {
+                    self.toggle_insights();
+                    continue;
+                }
                 (Key::F1, _, _, _) => {
                     self.feedback.load();
                     self.feedback.open = !self.feedback.open;
@@ -1051,7 +1067,18 @@ impl App {
         });
     }
 
+    /// Folder insights on or off (they live in the right pane, so turning
+    /// them on shows the pane too).
+    pub fn toggle_insights(&mut self) {
+        self.settings.insights = !self.settings.insights;
+        if self.settings.insights {
+            self.settings.preview_pane = true;
+        }
+        self.save_soon();
+    }
+
     pub fn set_sort(&mut self, k: crate::entries::SortKey) {
+        self.settings.extra_sort = None;
         let s = &mut self.settings.sort;
         if s.key == k {
             s.descending = !s.descending;
@@ -1827,6 +1854,8 @@ impl eframe::App for App {
                 self.space_view(ui, ctx);
             }
         });
+        self.folder_peek(ctx);
+        self.decks_window(ctx);
         self.info_card(ctx);
         self.fallback_menu(ctx);
         self.tag_picker(ctx);
@@ -1866,6 +1895,7 @@ impl eframe::App for App {
         for a in std::mem::take(&mut self.actions) {
             self.apply(a, ctx);
         }
+        self.folders.end_frame();
         crate::surface::end_frame(frame.gl().map(|g| &**g));
     }
 

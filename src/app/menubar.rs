@@ -39,6 +39,10 @@ pub const SHORTCUTS: &[(&str, &[(&str, &str)])] = &[
         ("Space", "Play / pause the preview pane"),
         ("M", "Sound on / off for hover previews"),
     ]),
+    ("Folders", &[
+        ("Shift+wheel / Shift+click on a folder", "Flip through its faces"),
+        ("Ctrl+I", "Folder insights on / off"),
+    ]),
     ("Help", &[
         ("Ctrl+/", "This list"),
         ("F1", "Feedback checklist"),
@@ -171,6 +175,16 @@ impl App {
                     self.settings.preview_pane = pane;
                     self.save_soon();
                 }
+                let mut ins = self.settings.insights;
+                if ui.checkbox(&mut ins, "Folder insights (Ctrl+I)").on_hover_text("With nothing selected, the right pane shows what's in the folder you're in").changed() {
+                    self.toggle_insights();
+                }
+                if item(ui, true, "Folder faces…", "") {
+                    self.fui.decks_open = true;
+                }
+                ui.menu_button("Folder columns (details)", |ui| {
+                    self.extra_cols_menu(ui);
+                });
                 let mut hidden = self.settings.show_hidden;
                 if ui.checkbox(&mut hidden, "Hidden items").changed() {
                     self.settings.show_hidden = hidden;

@@ -838,7 +838,7 @@ fn donut(p: &egui::Painter, c: Pos2, r: f32, w: f32, frac: f32, fg: Color32, bg:
 }
 
 /// An annular sector from angle `a0` to `a1` (radians, 0 = 3 o'clock, clockwise on screen).
-fn annulus(m: &mut Mesh, c: Pos2, r0: f32, r1: f32, a0: f32, a1: f32, col: Color32) {
+pub(crate) fn annulus(m: &mut Mesh, c: Pos2, r0: f32, r1: f32, a0: f32, a1: f32, col: Color32) {
     let steps = (((a1 - a0).abs() * r1 / 3.0).ceil() as usize).clamp(1, 256);
     let base = m.vertices.len() as u32;
     for i in 0..=steps {

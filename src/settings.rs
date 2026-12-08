@@ -44,6 +44,54 @@ pub struct Settings {
     /// Folders open in tabs when trees closed.
     pub tabs: Vec<PathBuf>,
     pub details_cols: [f32; 3],
+    /// Folder faces: which faces each kind of folder shows, and path rules.
+    pub face_decks: crate::faces::Decks,
+    /// Extra details columns about folders (header right-click toggles them).
+    pub details_extra: Vec<ExtraCol>,
+    /// Details view sorted by one of the extra columns (and descending?);
+    /// None = the regular sort.
+    pub extra_sort: Option<(ExtraCol, bool)>,
+    /// The live folder insights in the right pane when nothing is selected.
+    pub insights: bool,
+    /// Insights type ring by size (else by count).
+    pub insights_by_size: bool,
+}
+
+/// Optional columns in the details view, worked out lazily per folder.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ExtraCol {
+    /// Folders show their total size in the Size column.
+    FolderSize,
+    Items,
+    Subfolders,
+    /// Newest change anywhere inside.
+    Newest,
+    TypeMix,
+}
+
+impl ExtraCol {
+    pub const ALL: [ExtraCol; 5] = [ExtraCol::FolderSize, ExtraCol::Items, ExtraCol::Subfolders, ExtraCol::Newest, ExtraCol::TypeMix];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ExtraCol::FolderSize => "Folder sizes",
+            ExtraCol::Items => "Items",
+            ExtraCol::Subfolders => "Subfolders",
+            ExtraCol::Newest => "Newest inside",
+            ExtraCol::TypeMix => "Type mix",
+        }
+    }
+
+    /// Column width; FolderSize has none (it fills the Size column).
+    pub fn width(self) -> f32 {
+        match self {
+            ExtraCol::FolderSize => 0.0,
+            ExtraCol::Items => 70.0,
+            ExtraCol::Subfolders => 86.0,
+            ExtraCol::Newest => 130.0,
+            ExtraCol::TypeMix => 110.0,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default, PartialEq)]
@@ -82,6 +130,11 @@ impl Default for Settings {
             recent: Vec::new(),
             tabs: Vec::new(),
             details_cols: [170.0, 150.0, 90.0],
+            face_decks: Default::default(),
+            details_extra: vec![ExtraCol::FolderSize],
+            extra_sort: None,
+            insights: true,
+            insights_by_size: true,
         }
     }
 }
@@ -159,6 +212,27 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn old_settings_load_with_folder_feature_defaults() {
+        // A settings.json from before folder faces and insights.
+        let old = r#"{"dark": true, "theme": "", "view": "Details", "tile": 200.0, "pinned": ["/a"], "details_cols": [170.0, 150.0, 90.0]}"#;
+        let s: Settings = serde_json::from_str(old).unwrap();
+        assert_eq!(s.view, ViewMode::Details);
+        assert_eq!(s.tile, 200.0);
+        assert!(s.insights);
+        assert_eq!(s.details_extra, vec![ExtraCol::FolderSize]);
+        assert!(s.face_decks.rules.is_empty());
+        // And the new fields round-trip.
+        let mut s = Settings::default();
+        s.details_extra = vec![ExtraCol::Items, ExtraCol::TypeMix];
+        s.extra_sort = Some((ExtraCol::Items, true));
+        s.face_decks.set_rule("/v".into(), crate::faces::Reach::Down, vec![crate::faces::Face::Peek]);
+        let back: Settings = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
+        assert_eq!(back.details_extra, s.details_extra);
+        assert_eq!(back.extra_sort, s.extra_sort);
+        assert_eq!(back.face_decks, s.face_decks);
+    }
 
     #[test]
     fn unknown_and_missing_fields_fall_back() {

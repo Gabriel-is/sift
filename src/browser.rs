@@ -10,7 +10,7 @@ use crate::app::{truncate, Action, App, InfoCard};
 use crate::entries::{self, human_size, Entry, Kind, SortKey};
 use crate::icons::{self, Icon};
 use crate::preview::{self, clock, MediaInfo, Player};
-use crate::settings::ViewMode;
+use crate::settings::{ExtraCol, ViewMode};
 use crate::tab::Location;
 
 /// What's being dragged around inside trees.
@@ -162,7 +162,8 @@ impl App {
 
     fn item_response(&mut self, ctx: &egui::Context, resp: &egui::Response, vi: usize, e: &Entry) {
         let m = ctx.input(|i| i.modifiers);
-        if resp.clicked() {
+        // A Shift+click that flipped a folder's face doesn't select.
+        if resp.clicked() && !std::mem::take(&mut self.fui.eat_click) {
             self.tab().click(vi, m.command, m.shift);
             self.info = None;
         }
@@ -312,6 +313,8 @@ impl App {
         let rh = thumb_h + NAME_H + GAP;
         let n = self.tab_ref().visible.len();
         let rows = n.div_ceil(cols);
+        // The folder we're in, for the "share of this folder" bar on faces.
+        let parent_bytes = self.current_summary().map(|(_, s)| s.bytes);
         let total_h = rows as f32 * rh + 8.0;
         let ppp = ctx.pixels_per_point();
         self.hover_px = (((cw - GAP) * ppp) as i32, (((cw - GAP) * 9.0 / 16.0) * ppp) as i32);
@@ -340,16 +343,24 @@ impl App {
             };
             for (vi, e) in items {
                 let r = cell(vi).translate(origin.to_vec2());
-                self.tile(ui, ctx, r, thumb_h, vi, &e);
+                self.tile(ui, ctx, r, thumb_h, vi, &e, parent_bytes);
             }
         });
         self.scroll = (out.state.offset.y, out.inner_rect.height());
         let _ = th;
     }
 
-    fn tile(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, r: Rect, thumb_h: f32, vi: usize, e: &Entry) {
+    #[allow(clippy::too_many_arguments)]
+    fn tile(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, r: Rect, thumb_h: f32, vi: usize, e: &Entry, parent_bytes: Option<u64>) {
         let th = self.theme;
         let resp = ui.interact(r, egui::Id::new(("tile", &e.path)), Sense::click_and_drag());
+        let tr = Rect::from_min_size(r.min + vec2(6.0, 6.0), vec2(r.width() - 12.0, thumb_h - 6.0));
+        // A folder's face takes Shift+wheel / Shift+click before selection
+        // does, so a face flip can swallow its click.
+        let face_needed = crate::app::shows_face(e);
+        if face_needed {
+            self.face_input(ctx, tr, e, &resp);
+        }
         self.item_response(ctx, &resp, vi, e);
         let (selected, focused) = {
             let t = self.tab_ref();
@@ -366,7 +377,6 @@ impl App {
             p.rect_stroke(r, CornerRadius::same(10), Stroke::new(1.0_f32, th.selected_strong), egui::StrokeKind::Inside);
         }
         let cut = self.clip.as_ref().is_some_and(|(paths, cut)| *cut && paths.contains(&e.path));
-        let tr = Rect::from_min_size(r.min + vec2(6.0, 6.0), vec2(r.width() - 12.0, thumb_h - 6.0));
         // The thumbnail, or the playing video.
         let hovered_video = e.kind == Kind::Video && resp.hovered() && self.hover.is_some();
         if hovered_video {
@@ -376,6 +386,8 @@ impl App {
         if playing {
             let vr = fit(tr, 16.0 / 9.0);
             egui::Image::new((self.hover_tex.unwrap(), vr.size())).corner_radius(6).paint_at(ui, vr);
+        } else if face_needed {
+            self.folder_face(ui, tr, e, resp.hovered(), parent_bytes);
         } else if e.is_dir {
             let s = tr.height().min(tr.width()) * 0.78;
             icons::folder(&p, Rect::from_center_size(tr.center(), vec2(s * 1.15, s)), th.folder);
@@ -411,8 +423,15 @@ impl App {
             p.galley(pos2(nr.center().x, nr.top()), g, th.text);
         }
         if resp.hovered() && !resp.dragged() && !hovered_video {
-            let tip = tooltip_text(e, self.thumbs.duration(&e.path));
-            resp.on_hover_text_at_pointer(tip);
+            if e.is_dir {
+                // Folders peek instead of a tooltip.
+                if let Some(at) = ctx.pointer_latest_pos() {
+                    self.want_peek(e, at);
+                }
+            } else {
+                let tip = tooltip_text(e, self.thumbs.duration(&e.path));
+                resp.on_hover_text_at_pointer(tip);
+            }
         }
     }
 
@@ -508,10 +527,23 @@ impl App {
     fn details_view(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let th = self.theme;
         self.grid_cols = 1;
+        self.apply_extra_sort();
         let width = ui.available_width() - 6.0;
         let [w_date, w_type, w_size] = self.settings.details_cols;
-        let w_name = (width - w_date - w_type - w_size - 16.0).max(160.0);
+        // Extra folder columns, as many as fit beside a Name at least 200 wide.
+        let mut extra: Vec<ExtraCol> = Vec::new();
+        let mut w_extra = 0.0;
+        for c in self.extra_cols() {
+            if width - w_date - w_type - w_size - 16.0 - w_extra - c.width() >= 200.0 {
+                w_extra += c.width();
+                extra.push(c);
+            }
+        }
+        let w_name = (width - w_date - w_type - w_size - w_extra - 16.0).max(160.0);
+        let folder_sizes = self.settings.details_extra.contains(&ExtraCol::FolderSize);
+        let extra_sort = self.settings.extra_sort;
         let cols = [(SortKey::Name, "Name", w_name), (SortKey::Modified, "Date modified", w_date), (SortKey::Type, "Type", w_type), (SortKey::Size, "Size", w_size)];
+        let arrow = |d: bool| if d { "↓" } else { "↑" };
         // Header.
         let (hr, _) = ui.allocate_exact_size(vec2(width, HEADER_H), Sense::hover());
         let mut x = hr.left();
@@ -521,14 +553,22 @@ impl App {
             if resp.hovered() {
                 ui.painter().rect_filled(r, CornerRadius::same(5), th.hover);
             }
-            let on = self.settings.sort.key == *key;
-            let text = if on { format!("{label} {}", if self.settings.sort.descending { "↓" } else { "↑" }) } else { label.to_string() };
+            // With folder sizes on, Size sorts by them (folders included).
+            let size_extra = *key == SortKey::Size && folder_sizes;
+            let on = if size_extra { extra_sort.is_some_and(|(c, _)| c == ExtraCol::FolderSize) } else { extra_sort.is_none() && self.settings.sort.key == *key };
+            let desc = if size_extra { extra_sort.is_some_and(|(_, d)| d) } else { self.settings.sort.descending };
+            let text = if on { format!("{label} {}", arrow(desc)) } else { label.to_string() };
             let align = if *key == SortKey::Size { Align2::RIGHT_CENTER } else { Align2::LEFT_CENTER };
             let tx = if *key == SortKey::Size { r.right() - 10.0 } else { r.left() + 8.0 };
             ui.painter().text(pos2(tx, r.center().y), align, text, FontId::proportional(12.0), if on { th.text } else { th.text_weak });
             if resp.clicked() {
-                self.set_sort(*key);
+                if size_extra {
+                    self.set_extra_sort(ExtraCol::FolderSize);
+                } else {
+                    self.set_sort(*key);
+                }
             }
+            resp.context_menu(|ui| self.extra_cols_menu(ui));
             // Resize handles between columns (not after Name, which flexes).
             if i > 0 {
                 let hr2 = Rect::from_center_size(pos2(r.left(), r.center().y), vec2(8.0, HEADER_H));
@@ -541,6 +581,28 @@ impl App {
                 }
             }
             x += w;
+        }
+        for c in &extra {
+            let r = Rect::from_min_size(pos2(x, hr.top()), vec2(c.width(), HEADER_H));
+            let resp = ui.interact(r, egui::Id::new(("hdr-x", *c as u8)), Sense::click());
+            if resp.hovered() {
+                ui.painter().rect_filled(r, CornerRadius::same(5), th.hover);
+            }
+            let on = extra_sort.is_some_and(|(k, _)| k == *c);
+            let text = if on { format!("{} {}", c.label(), arrow(extra_sort.is_some_and(|(_, d)| d))) } else { c.label().to_string() };
+            let right = matches!(c, ExtraCol::Items | ExtraCol::Subfolders);
+            let (tx, align) = if right { (r.right() - 10.0, Align2::RIGHT_CENTER) } else { (r.left() + 8.0, Align2::LEFT_CENTER) };
+            ui.painter().text(pos2(tx, r.center().y), align, text, FontId::proportional(12.0), if on { th.text } else { th.text_weak });
+            if resp.clicked() {
+                self.set_extra_sort(*c);
+            }
+            resp.on_hover_text("Click to sort. Right-click to choose folder columns.").context_menu(|ui| self.extra_cols_menu(ui));
+            x += c.width();
+        }
+        // The empty rest of the header also takes the right-click.
+        if x < hr.right() {
+            let rest = Rect::from_min_max(pos2(x, hr.top()), hr.max);
+            ui.interact(rest, egui::Id::new("hdr-rest"), Sense::click()).context_menu(|ui| self.extra_cols_menu(ui));
         }
         ui.painter().hline(hr.x_range(), hr.bottom(), Stroke::new(1.0_f32, th.line));
 
@@ -611,12 +673,28 @@ impl App {
                 x += w_type;
                 if !e.is_dir {
                     p.text(pos2(x + w_size - 10.0, r.center().y), Align2::RIGHT_CENTER, human_size(e.size), FontId::proportional(12.5), th.text_weak);
+                } else if folder_sizes {
+                    let txt = match self.folders.get(&e.path, e.modified) {
+                        Some(s) => s.size_label(),
+                        None => "…".into(),
+                    };
+                    p.text(pos2(x + w_size - 10.0, r.center().y), Align2::RIGHT_CENTER, txt, FontId::proportional(12.5), th.text_faint);
+                }
+                x += w_size;
+                for c in &extra {
+                    let cr = Rect::from_min_size(pos2(x, r.top()), vec2(c.width(), ROW_H));
+                    self.extra_cell(&p, cr, &e, *c);
+                    x += c.width();
                 }
                 if e.kind == Kind::Video && resp.hovered() && self.hover.is_some() {
                     self.hover_wanted = Some(e.path.clone());
                     popup = Some((e.path.clone(), r.left_bottom() + vec2(40.0, 4.0)));
                 }
-                if resp.hovered() && !resp.dragged() && e.kind != Kind::Video {
+                if resp.hovered() && !resp.dragged() && e.is_dir {
+                    if let Some(at) = ctx.pointer_latest_pos() {
+                        self.want_peek(&e, at);
+                    }
+                } else if resp.hovered() && !resp.dragged() && e.kind != Kind::Video {
                     resp.on_hover_text_at_pointer(tooltip_text(&e, None));
                 }
             }
@@ -691,6 +769,7 @@ impl App {
             }
         }
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| match sel.len() {
+            0 if self.settings.insights => self.insights(ui),
             0 => self.pane_folder(ui),
             1 => self.pane_entry(ui, ctx, &sel[0]),
             n => {

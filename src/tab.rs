@@ -100,6 +100,28 @@ pub struct Tab {
     /// In a library: only files below this folder.
     pub lib_folder: Option<PathBuf>,
     lib_cache: (usize, Vec<(PathBuf, usize, u64)>),
+    /// What the folder watcher saw change here, newest last: (when, added,
+    /// removed, modified). Cleared when the tab moves.
+    pub changes: Vec<Change>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Change {
+    pub at: f64,
+    pub added: usize,
+    pub removed: usize,
+    pub modified: usize,
+}
+
+/// What changed between two listings of the same folder.
+pub fn diff_listing(old: &[Entry], new: &[Entry]) -> (usize, usize, usize) {
+    use std::collections::HashMap;
+    let before: HashMap<&Path, Option<std::time::SystemTime>> = old.iter().map(|e| (e.path.as_path(), e.modified)).collect();
+    let after: HashSet<&Path> = new.iter().map(|e| e.path.as_path()).collect();
+    let added = new.iter().filter(|e| !before.contains_key(e.path.as_path())).count();
+    let removed = old.iter().filter(|e| !after.contains(e.path.as_path())).count();
+    let modified = new.iter().filter(|e| before.get(e.path.as_path()).is_some_and(|m| *m != e.modified)).count();
+    (added, removed, modified)
 }
 
 impl Tab {
@@ -130,6 +152,7 @@ impl Tab {
             space_return: None,
             lib_folder: None,
             lib_cache: (0, Vec::new()),
+            changes: Vec::new(),
         }
     }
 
@@ -187,6 +210,16 @@ impl Tab {
                 match res {
                     Ok(mut v) => {
                         entries::sort_entries(&mut v, sort);
+                        // A reload of the same folder (the watcher): note what changed.
+                        if !self.entries.is_empty() && self.search.is_none() {
+                            let (added, removed, modified) = diff_listing(&self.entries, &v);
+                            if added + removed + modified > 0 {
+                                self.changes.push(Change { at: now, added, removed, modified });
+                                if self.changes.len() > 20 {
+                                    self.changes.remove(0);
+                                }
+                            }
+                        }
                         self.entries = v;
                         self.error = None;
                     }
@@ -339,6 +372,7 @@ impl Tab {
         self.rename = None;
         self.entries.clear();
         self.visible.clear();
+        self.changes.clear();
         self.scroll_to = Some(0);
         if let (Some(from), Some(here)) = (came_from, self.loc.folder()) {
             if from.parent() == Some(here) {
@@ -620,6 +654,15 @@ mod tests {
         assert_eq!(t.focus, Some(2));
         t.type_ahead("c", 5.0);
         assert_eq!(t.focus, Some(3));
+    }
+
+    #[test]
+    fn listing_diff_counts_changes() {
+        let a = tab_with(&["a", "b", "c"]).entries;
+        let mut b = tab_with(&["b", "c", "d", "e"]).entries;
+        b[0].modified = Some(std::time::UNIX_EPOCH);
+        assert_eq!(diff_listing(&a, &b), (2, 1, 1));
+        assert_eq!(diff_listing(&a, &a), (0, 0, 0));
     }
 
     #[test]
