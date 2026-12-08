@@ -9,11 +9,13 @@
 
 mod app;
 mod browser;
+mod claude;
 mod entries;
 mod feedback;
 mod fileops;
 mod gl_procs;
 mod icons;
+mod mcp;
 mod mpv;
 mod preview;
 mod search;
@@ -28,6 +30,11 @@ mod thumbs;
 use std::path::PathBuf;
 
 fn main() -> eframe::Result<()> {
+    // `sift --mcp`: no window, an MCP server on stdin/stdout for Claude (mcp.rs).
+    if std::env::args().any(|a| a == "--mcp") {
+        mcp::serve();
+        return Ok(());
+    }
     // `sift <folder>` opens that folder; a file opens its folder with it selected.
     let start = std::env::args_os().nth(1).map(PathBuf::from).and_then(|p| {
         let p = std::fs::canonicalize(&p).unwrap_or(p);

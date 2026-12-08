@@ -909,6 +909,9 @@ impl App {
             if ui.button("Copy path").clicked() {
                 self.actions.push(Action::CopyPath(vec![e.path.clone()]));
             }
+            if ui.button("Ask Claude").on_hover_text("Open a Claude chat about this, already told what it is").clicked() {
+                self.actions.push(Action::AskClaude(vec![e.path.clone()]));
+            }
         });
         // A file the space scan found copies of: say where the others are.
         if !e.is_dir {
@@ -985,6 +988,10 @@ impl App {
                     if ui.button("Copy path").clicked() {
                         self.actions.push(Action::CopyPath(vec![e.path.clone()]));
                     }
+                    if ui.button("Ask Claude").clicked() {
+                        self.actions.push(Action::AskClaude(vec![e.path.clone()]));
+                        keep = false;
+                    }
                     if e.kind == Kind::Video && self.scrub.is_some() && ui.button("Open in scrub").clicked() {
                         self.actions.push(Action::OpenInScrub(e.path.clone()));
                         keep = false;
@@ -1032,6 +1039,7 @@ impl App {
                 } else {
                     let first = paths[0].clone();
                     item(ui, "Open", "Enter", Some(Action::Open(first.clone())));
+                    item(ui, "Ask Claude about this", "", Some(Action::AskClaude(paths.clone())));
                     if first.is_dir() {
                         item(ui, "Open in new tab", "", Some(Action::OpenNewTab(first.clone())));
                         item(ui, "Open terminal here", "", Some(Action::Terminal(first.clone())));

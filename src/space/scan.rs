@@ -572,7 +572,7 @@ fn finish(acc: Acc) -> Analysis {
     }
 }
 
-#[cfg(test)]
+/// A job to `run` on the calling thread (tests, `sift --mcp`).
 pub fn test_job(root: PathBuf) -> ScanJob {
     ScanJob {
         root,

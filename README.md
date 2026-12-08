@@ -17,10 +17,25 @@ Open with, search, drag and drop with Explorer) and adds:
   used-space history for every drive, cleanup suggestions (build folders,
   caches, duplicates, old installers, re-encode candidates, the Recycle Bin)
   and the largest files, with recycling straight from those screens.
+- **Fast search**: This PC searches every drive as you type. Folders are
+  walked on 16 threads and every name is kept in memory, so the second
+  search is instant.
+- **Libraries**: every video, song, picture or document on the PC in one
+  list, narrowed by the folders that hold most of them.
+- **Pins and groups**: drag pinned folders to reorder; save the open tabs as
+  a group ("Work", "Videos") and reopen them all with one click.
+- **Claude**: right-click → Ask Claude about this opens a Claude session
+  already told what the file is (Claude Code in that folder if installed,
+  else claude.ai). `sift --mcp` is an MCP server, so Claude can use sift's
+  search and disk analysis: `claude mcp add sift -- "C:\path\to\sift.exe" --mcp`
+  (••• → Connect sift to Claude copies that line).
 - **Test & feedback** (F1): a built-in checklist and notes, exported as a
   Markdown report. See [docs/TESTING.md](docs/TESTING.md).
 
-Dark by default, with a light theme.
+Themes: Dark, Light, Dark Grey, Paper and scrub's skins (Soap, Sunset,
+Aurora, Vaporwave, Ember, Ocean, Kyiv...), from the moon/sun button in the
+toolbar. Space scans are saved, so the space screens reopen instantly and
+refresh behind the scenes.
 
 ## Build
 
@@ -51,6 +66,10 @@ thumbnails there yet); Windows is the target.
 | `src/preview.rs`, `mpv.rs`, `surface.rs`, `gl_procs.rs` | libmpv players rendering into GL textures |
 | `src/thumbs.rs` | thumbnail workers and cache |
 | `src/space/` | disk scan, categories, history, cleanup tips, their screens |
+| `src/search.rs` | parallel walk + in-memory name index behind search and libraries |
+| `src/mcp.rs` | `sift --mcp`: MCP server (search, folders, file info, disk usage) |
+| `src/claude.rs` | Ask Claude about this |
+| `src/theme.rs` | themes and skins |
 | `src/feedback.rs` | the Test & feedback window |
 
 ## Credits

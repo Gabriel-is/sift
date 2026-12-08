@@ -20,6 +20,8 @@ pub enum MenuOutcome {
     /// The user picked Delete: sift recycles (so Undo works).
     Delete,
     Cancelled,
+    /// sift's own item at the top of the menu.
+    AskClaude,
     /// No native menu here; show sift's own.
     Unsupported,
 }
@@ -445,6 +447,13 @@ mod win {
                 let _ = DestroyMenu(menu);
                 return MenuOutcome::Unsupported;
             }
+            // sift's own items go first, above the shell's.
+            const ASK_CLAUDE: u32 = 0x8001;
+            if background.is_none() {
+                use windows::Win32::UI::WindowsAndMessaging::{InsertMenuW, MF_BYPOSITION, MF_SEPARATOR, MF_STRING};
+                let _ = InsertMenuW(menu, 0, MF_BYPOSITION | MF_SEPARATOR, 0, PCWSTR::null());
+                let _ = InsertMenuW(menu, 0, MF_BYPOSITION | MF_STRING, ASK_CLAUDE as usize, windows::core::w!("Ask Claude about this"));
+            }
             ACTIVE.with(|a| *a.borrow_mut() = Some((cm.cast::<IContextMenu3>().ok(), cm.cast::<IContextMenu2>().ok())));
             let subclassed = SetWindowSubclass(hwnd, Some(subclass), 0x51F7, 0).as_bool();
             let mut pt = POINT::default();
@@ -455,7 +464,9 @@ mod win {
                 let _ = RemoveWindowSubclass(hwnd, Some(subclass), 0x51F7);
             }
             ACTIVE.with(|a| *a.borrow_mut() = None);
-            let out = if cmd >= FIRST {
+            let out = if cmd == ASK_CLAUDE {
+                MenuOutcome::AskClaude
+            } else if cmd >= FIRST {
                 let id = cmd - FIRST;
                 let verb = verb_of(&cm, id);
                 match verb.as_str() {

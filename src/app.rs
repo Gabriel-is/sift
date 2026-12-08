@@ -50,6 +50,8 @@ pub enum Action {
     SelectAll,
     /// Open a tab with every file of a kind on the PC (all videos...).
     Library(entries::Kind),
+    /// Open a Claude session about these files.
+    AskClaude(Vec<PathBuf>),
     /// Open a tab listing these files (all copies of a duplicate...).
     ShowFiles { title: String, paths: Vec<PathBuf> },
     Toast(String),
@@ -442,6 +444,7 @@ impl App {
                 match shell::context_menu(self.hwnd, &paths, extended) {
                     MenuOutcome::Rename => self.apply(Action::Rename(paths[0].clone()), ctx),
                     MenuOutcome::Delete => self.apply(Action::Recycle(paths), ctx),
+                    MenuOutcome::AskClaude => self.apply(Action::AskClaude(paths), ctx),
                     MenuOutcome::Done(_) | MenuOutcome::Cancelled => {}
                     MenuOutcome::Unsupported => self.fallback = Some((paths, ctx.pointer_latest_pos().unwrap_or_default())),
                 }
@@ -606,6 +609,14 @@ impl App {
             }
             Action::SelectAll => self.tab().select_all(),
             Action::Toast(s) => self.toast(s),
+            Action::AskClaude(paths) => {
+                // Anything the space screens know about it goes in the question.
+                let context = paths.first().and_then(|p| self.space.dupe_of(p)).map(|d| format!("My disk tool lists it as a likely duplicate: {} copies of {}.", d.paths.len(), entries::human_size(d.size)));
+                match crate::claude::ask(&paths, context.as_deref()) {
+                    Ok(w) => self.toast(format!("Asking Claude in {w}")),
+                    Err(e) => self.toast(format!("Couldn't open Claude: {e:#}")),
+                }
+            }
             Action::Library(kind) => {
                 let roots: Vec<PathBuf> = self.drives.iter().map(|d| d.mount.clone()).collect();
                 let title = library_title(kind);
@@ -955,6 +966,16 @@ impl App {
             if ui.add_enabled(has_sel, egui::Button::new("Copy path").shortcut_text("Ctrl+Shift+C")).clicked() {
                 let p = self.tab_ref().selected_paths();
                 self.actions.push(Action::CopyPath(p));
+                ui.close_menu();
+            }
+            if ui.add_enabled(has_sel, egui::Button::new("Ask Claude about the selection")).clicked() {
+                let p = self.tab_ref().selected_paths();
+                self.actions.push(Action::AskClaude(p));
+                ui.close_menu();
+            }
+            if ui.button("Connect sift to Claude (MCP)…").on_hover_text("Copies the command that lets Claude Code search your files and disk usage through sift").clicked() {
+                ctx_copy_mcp(ui.ctx());
+                self.toast("Copied. Paste it in a terminal: Claude Code can then use sift's search and disk tools.");
                 ui.close_menu();
             }
             ui.separator();
@@ -1657,6 +1678,10 @@ pub fn truncate(s: &str, max: usize) -> String {
         t.push('…');
         t
     }
+}
+
+fn ctx_copy_mcp(ctx: &egui::Context) {
+    ctx.copy_text(crate::claude::mcp_add_command());
 }
 
 pub fn library_title(k: entries::Kind) -> &'static str {

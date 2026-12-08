@@ -72,6 +72,9 @@ pub const CHECKLIST: &[(&str, &[(&str, &str)])] = &[
         ("filter", "Typing in the search box filters this folder as you type"),
         ("deep", "Press Enter in the search box to search all subfolders; results stream in"),
         ("tabs", "Ctrl+T new tab, Ctrl+W close, Ctrl+Tab switch; middle-click a folder or tab"),
+        ("pcsearch", "On This PC, type in the search box: every drive is searched as you type; the second search is instant (status bar shows the time)"),
+        ("libraries", "Sidebar → Libraries → All videos: every video on the PC; the folder chips at the top narrow it down"),
+        ("pins", "Drag pinned folders to reorder them; + under Groups saves the open tabs, clicking the group reopens them all"),
     ]),
     ("What's using space", &[
         ("scan", "Pick a drive: the scan shows progress and can be stopped"),
@@ -82,9 +85,16 @@ pub const CHECKLIST: &[(&str, &[(&str, &str)])] = &[
         ("clean", "\"Get space back\" suggests sensible things (build junk, caches, duplicates, old installers, Recycle Bin)"),
         ("largest", "\"Largest files\" lists the biggest files; videos preview on hover"),
         ("speed", "How long does a full scan of your biggest drive take? (put the time in the note)"),
+        ("cached", "Leave the space screen and come back (or restart sift): the last scan shows at once and updates behind it"),
+        ("dupes", "Get space back → Likely duplicates: every copy is listed; \"Show all copies\" opens them side by side; Back returns here"),
+    ]),
+    ("Claude", &[
+        ("askclaude", "Right-click a file → Ask Claude about this: a Claude chat opens, already told what the file is"),
+        ("mcp", "••• → Connect sift to Claude (MCP), paste the command in a terminal: Claude Code can then search your files"),
     ]),
     ("Look and feel", &[
-        ("theme", "Sun/moon button switches light and dark; both look good"),
+        ("theme", "The theme button (moon/sun) lists every theme; each one looks right, and it comes back after a restart"),
+        ("flicker", "No flicker anywhere: scrolling, hovering videos, resizing the window"),
         ("dpi", "Text and icons are sharp at your display scaling"),
         ("feel", "Anything that feels slow, ugly, confusing or missing compared to Explorer? (note it)"),
     ]),
