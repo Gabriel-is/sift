@@ -62,7 +62,7 @@ fn cache_file(root: &Path) -> PathBuf {
 }
 
 /// Bump when ScanResult changes shape; older files are ignored.
-const CACHE_VERSION: u32 = 1;
+const CACHE_VERSION: u32 = 2;
 
 pub fn save_scan(r: &ScanResult) -> std::io::Result<()> {
     let f = cache_file(&r.root);
@@ -132,12 +132,24 @@ impl SpaceState {
         self.result = Some(r);
     }
 
+    /// Update the scan: only folders that changed since the one on screen are
+    /// read again (a full walk when there's none, or it's a week old).
     pub fn rescan(&mut self) {
+        self.rescan_with(false);
+    }
+
+    /// Read every folder again, ignoring what the last scan knew.
+    pub fn rescan_full(&mut self) {
+        self.rescan_with(true);
+    }
+
+    fn rescan_with(&mut self, full: bool) {
         if let Some(j) = self.job.take() {
             j.cancel.store(true, Ordering::Relaxed);
         }
         if let Some(t) = self.target.clone() {
-            self.job = Some(scan::start(t));
+            let prev = if full { None } else { self.result.as_ref().filter(|r| r.root == t).cloned() };
+            self.job = Some(scan::start(t, prev));
             self.note = None;
         }
     }
@@ -222,8 +234,16 @@ impl App {
                     }
                 }
             });
-            if self.space.job.is_none() && self.space.target.is_some() && ui.button("Scan again").clicked() {
-                self.space.rescan();
+            if self.space.job.is_none() && self.space.target.is_some() {
+                let r = ui.button("Scan again").on_hover_text("Reads only the folders that changed since the last scan.
+Shift+click reads everything again.");
+                if r.clicked() {
+                    if ui.input(|i| i.modifiers.shift) {
+                        self.space.rescan_full();
+                    } else {
+                        self.space.rescan();
+                    }
+                }
             }
             if let Some(j) = &self.space.job {
                 if self.space.result.is_some() {
@@ -324,7 +344,13 @@ impl App {
                     stat(ui, &th, "Cleared here", &human_size(self.space.freed));
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.label(RichText::new(format!("scanned {} in {:.1} s", ago(r.started), r.seconds)).color(th.text_faint).small());
+                    let how = if r.reused > 0 {
+                        format!("updated {} in {:.1} s: {} of {} folders changed", ago(r.started), r.seconds, r.read, r.read + r.reused)
+                    } else {
+                        format!("scanned {} in {:.1} s", ago(r.started), r.seconds)
+                    };
+                    ui.label(RichText::new(how).color(th.text_faint).small())
+                        .on_hover_text(format!("Last full read of every folder: {}. Shift+click Scan again to do one now.", ago(r.full)));
                 });
             });
             if let Some((cap, free)) = r.volume {
@@ -1097,7 +1123,7 @@ mod tests {
         let a = Node { name: "a".into(), is_dir: true, size: 20, files: 2, ..Default::default() };
         let b = Node { name: "b".into(), size: 10, files: 1, ..Default::default() };
         root.children = vec![a, b];
-        s.result = Some(ScanResult { root: PathBuf::from("/x"), tree: root, analysis: Default::default(), started: 0, seconds: 0.0, volume: None });
+        s.result = Some(ScanResult { root: PathBuf::from("/x"), tree: root, analysis: Default::default(), started: 0, seconds: 0.0, volume: None, full: 0, read: 0, reused: 0, index: Default::default() });
         s.path = vec!["a".into()];
         s.removed(Path::new("/x/a"));
         let r = s.result.as_ref().unwrap();

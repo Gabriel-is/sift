@@ -27,6 +27,12 @@ const REENCODE_MIN: u64 = 700 * 1024 * 1024;
 /// Rough share a re-encode to HEVC gives back.
 pub const REENCODE_SAVE: f64 = 0.45;
 const LARGEST_KEEP: usize = 200;
+/// Files at least this big are checked one by one on a quick rescan: a file
+/// growing in place doesn't touch its folder's modified time, and big files
+/// are where the space is.
+const BIG: u64 = 16 * 1024 * 1024;
+/// A quick rescan still walks everything when the last full walk is older.
+pub const FULL_EVERY: i64 = 7 * 86_400;
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Node {
@@ -125,6 +131,38 @@ pub struct ScanResult {
     pub seconds: f64,
     /// (capacity, free) of the volume holding the root.
     pub volume: Option<(u64, u64)>,
+    /// When every folder was last read from disk (unix seconds).
+    pub full: i64,
+    /// Folders read from disk this time, and folders reused unchanged.
+    pub read: u64,
+    pub reused: u64,
+    /// What each folder held, so the next scan can skip unchanged ones.
+    pub index: HashMap<PathBuf, DirRec>,
+}
+
+/// One folder's own files, summed up: enough to rebuild its share of the
+/// tree and the analysis without reading it again. Its tree nodes (files,
+/// subfolders) come from the previous scan's tree.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct DirRec {
+    /// The folder's modified time (ns): changes when an entry is added,
+    /// removed or renamed directly inside it.
+    mtime: i64,
+    /// The junk category and repo state it was read under.
+    forced: Option<String>,
+    in_repo: bool,
+    has_cargo: bool,
+    file_bytes: u64,
+    file_count: u64,
+    newest: i64,
+    forced_bytes: (u64, u64),
+    cats: Vec<(String, u64, u64)>,
+    months: Vec<(String, String, u64)>,
+    exts: Vec<(String, u64, u64)>,
+    /// Files of BIG size or more, plus the five biggest: (name, size, mtime s, category).
+    big: Vec<(String, u64, i64, String)>,
+    /// Archives in a Downloads folder: (size, name, newest of modified/created).
+    dl: Vec<(u64, String, i64)>,
 }
 
 pub struct ScanJob {
@@ -137,6 +175,10 @@ pub struct ScanJob {
     pub done: AtomicBool,
     pub result: Mutex<Option<ScanResult>>,
     pub started: std::time::Instant,
+    /// Folders reused from the previous scan.
+    pub reused: AtomicU64,
+    /// The scan to update; None reads everything.
+    prev: Option<ScanResult>,
 }
 
 #[derive(Default)]
@@ -213,6 +255,8 @@ struct Ctx<'a> {
     now: i64,
     /// Hard links seen (Unix): counted once.
     inodes: Mutex<HashSet<(u64, u64)>>,
+    prev: Option<&'a HashMap<PathBuf, DirRec>>,
+    index: Mutex<HashMap<PathBuf, DirRec>>,
     #[cfg(unix)]
     root_dev: u64,
 }
@@ -274,12 +318,147 @@ struct DirInfo {
     in_repo: bool,
 }
 
-fn scan_dir(ctx: &Ctx, path: &Path, name: String, info: DirInfo) -> Node {
+fn mtime_ns(md: &fs::Metadata) -> i64 {
+    md.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map(|d| d.as_nanos() as i64).unwrap_or(0)
+}
+
+/// The previous scan's record for `path`, if nothing in the folder changed:
+/// same modified time, same junk/repo context, and its big files unchanged.
+fn unchanged<'a>(ctx: &Ctx<'a>, path: &Path, info: &DirInfo, prev: Option<&Node>) -> Option<&'a DirRec> {
+    prev?;
+    let rec = ctx.prev?.get(path)?;
+    let md = fs::metadata(path).ok()?;
+    if mtime_ns(&md) != rec.mtime || rec.forced.as_deref() != info.forced.map(|f| f.0) || rec.in_repo != info.in_repo {
+        return None;
+    }
+    for (name, size, mtime, _) in rec.big.iter().filter(|b| b.1 >= BIG) {
+        let md = fs::metadata(path.join(name)).ok()?;
+        if md.len() != *size || secs(md.modified()) != Some(*mtime) {
+            return None;
+        }
+    }
+    Some(rec)
+}
+
+/// Rebuild a folder's share of the analysis from its record.
+fn acc_from(ctx: &Ctx, path: &Path, rec: &DirRec) -> Acc {
+    let mut a = Acc::default();
+    for (c, b, n) in &rec.cats {
+        a.cats.insert(c.clone(), (*b, *n));
+    }
+    for (m, c, b) in &rec.months {
+        *a.months.entry(m.clone()).or_default().entry(c.clone()).or_default() += b;
+    }
+    for (e, b, n) in &rec.exts {
+        a.exts.insert(e.clone(), (*b, *n));
+    }
+    for (name, size, _, c) in &rec.big {
+        let p = path.join(name);
+        let name_l = name.to_lowercase();
+        push_top(&mut a.largest, (*size, p.clone(), c.clone()), LARGEST_KEEP);
+        if *size >= DUPE_MIN {
+            a.dupes.entry((*size, name_l.clone())).or_default().push(p.clone());
+        }
+        let ext = cat::ext_of(&name_l);
+        if *size >= REENCODE_MIN && cat::is_video(ext) && matches!(c.as_str(), "movies" | "tv" | "private" | "video") && !cat::name_says_efficient(&name_l) {
+            a.reencode.0 += 1;
+            a.reencode.1 += size;
+            let r = a.reencode_dirs.entry(path.to_path_buf()).or_default();
+            r.0 += 1;
+            r.1 += size;
+        }
+    }
+    for (size, name, ts) in &rec.dl {
+        if ctx.now - ts > 30 * 86_400 {
+            a.downloads_old.0 += 1;
+            a.downloads_old.1 += size;
+            push_top(&mut a.downloads_top, (*size, path.join(name)), 20);
+        }
+    }
+    a
+}
+
+/// Register junk folders among `names` and work out each subfolder's context.
+fn plan_subdirs(path: &Path, names: Vec<String>, info: &DirInfo, in_repo: bool, has_cargo: bool, junk_here: &mut Vec<Junk>) -> Vec<(PathBuf, String, DirInfo)> {
+    names
+        .into_iter()
+        .map(|fname| {
+            let p = path.join(&fname);
+            let mut forced = info.forced;
+            if forced.is_none() {
+                let path_l = cat::norm(&p.to_string_lossy());
+                if let Some((kind, reason, c)) = junk_kind(&path_l, &fname.to_lowercase(), has_cargo) {
+                    junk_here.push(Junk { path: p.clone(), kind: kind.into(), reason: reason.into(), bytes: 0, files: 0 });
+                    // Index fixed up when merged (local index for now).
+                    forced = Some((c, usize::MAX - (junk_here.len() - 1)));
+                }
+            }
+            (p, fname, DirInfo { forced, in_repo })
+        })
+        .collect()
+}
+
+/// Merge a folder's share into the shared analysis and give its subfolders
+/// their junk indices in the shared list.
+fn commit(ctx: &Ctx, info: &DirInfo, local: Acc, junk_here: Vec<Junk>, forced_bytes: (u64, u64), subdirs: Vec<(PathBuf, String, DirInfo)>) -> Vec<(PathBuf, String, DirInfo)> {
+    let mut base = 0usize;
+    if !junk_here.is_empty() || !local.cats.is_empty() || forced_bytes.1 > 0 {
+        let mut acc = ctx.acc.lock().unwrap();
+        base = acc.junk.len();
+        acc.junk.extend(junk_here);
+        if let Some((_, idx)) = info.forced {
+            let j = &mut acc.junk[idx];
+            j.bytes += forced_bytes.0;
+            j.files += forced_bytes.1;
+        }
+        acc.merge(local);
+    }
+    subdirs
+        .into_iter()
+        .map(|(p, n, mut i)| {
+            if let Some((c, idx)) = i.forced {
+                if idx > usize::MAX / 2 {
+                    i.forced = Some((c, base + (usize::MAX - idx)));
+                }
+            }
+            (p, n, i)
+        })
+        .collect()
+}
+
+fn scan_dir(ctx: &Ctx, path: &Path, name: String, info: DirInfo, prev: Option<&Node>) -> Node {
     let job = ctx.job;
     let mut node = Node { name, is_dir: true, ..Default::default() };
     if job.cancel.load(Ordering::Relaxed) {
         return node;
     }
+    if let Some(rec) = unchanged(ctx, path, &info, prev) {
+        let prev = prev.unwrap();
+        job.reused.fetch_add(1, Ordering::Relaxed);
+        job.files.fetch_add(rec.file_count, Ordering::Relaxed);
+        job.bytes.fetch_add(rec.file_bytes, Ordering::Relaxed);
+        let names: Vec<String> = prev.children.iter().filter(|c| c.is_dir && !c.unseen).map(|c| c.name.clone()).collect();
+        let mut junk_here = Vec::new();
+        let subdirs = plan_subdirs(path, names, &info, rec.in_repo || prev.children.iter().any(|c| c.is_dir && c.name == ".git"), rec.has_cargo, &mut junk_here);
+        let subdirs = commit(ctx, &info, acc_from(ctx, path, rec), junk_here, rec.forced_bytes, subdirs);
+        ctx.index.lock().unwrap().insert(path.to_path_buf(), rec.clone());
+        let mut children: Vec<Node> = subdirs
+            .into_par_iter()
+            .map(|(p, n, i)| {
+                let pc = prev.children.iter().find(|c| c.is_dir && c.name == n);
+                scan_dir(ctx, &p, n, i, pc)
+            })
+            .collect();
+        let files: Vec<Node> = prev.children.iter().filter(|c| !c.is_dir && !c.unseen).cloned().collect();
+        node.files = rec.file_count + children.iter().map(|c| c.files).sum::<u64>();
+        node.size = rec.file_bytes + children.iter().map(|c| c.size).sum::<u64>();
+        node.newest = rec.newest.max(children.iter().map(|c| c.newest).max().unwrap_or(0));
+        children.extend(files);
+        children.sort_by(|a, b| b.size.cmp(&a.size));
+        node.children = children;
+        return node;
+    }
+    let dir_mtime = fs::metadata(path).map(|m| mtime_ns(&m)).unwrap_or(0);
     let rd = match fs::read_dir(path) {
         Ok(r) => r,
         Err(_) => {
@@ -294,10 +473,12 @@ fn scan_dir(ctx: &Ctx, path: &Path, name: String, info: DirInfo) -> Node {
 
     let mut local = Acc::default();
     let mut files: Vec<Node> = Vec::new();
-    let mut subdirs: Vec<(PathBuf, String, DirInfo)> = Vec::new();
+    let mut subdir_names: Vec<String> = Vec::new();
     let mut junk_here: Vec<Junk> = Vec::new();
     let mut file_bytes = 0u64;
     let mut forced_bytes = (0u64, 0u64);
+    let mut rec = DirRec { mtime: dir_mtime, forced: info.forced.map(|f| f.0.to_string()), in_repo: info.in_repo, has_cargo, ..Default::default() };
+    let mut all_big: Vec<(String, u64, i64, String)> = Vec::new();
 
     for e in entries {
         let Ok(ft) = e.file_type() else { continue };
@@ -308,22 +489,13 @@ fn scan_dir(ctx: &Ctx, path: &Path, name: String, info: DirInfo) -> Node {
         let fname = e.file_name().to_string_lossy().into_owned();
         let name_l = fname.to_lowercase();
         if ft.is_dir() {
-            let path_l = cat::norm(&p.to_string_lossy());
             #[cfg(unix)]
             if let Ok(md) = e.metadata() {
                 if other_filesystem(ctx, &md) {
                     continue;
                 }
             }
-            let mut forced = info.forced;
-            if forced.is_none() {
-                if let Some((kind, reason, c)) = junk_kind(&path_l, &name_l, has_cargo) {
-                    junk_here.push(Junk { path: p.clone(), kind: kind.into(), reason: reason.into(), bytes: 0, files: 0 });
-                    // Index fixed up when merged (local index for now).
-                    forced = Some((c, usize::MAX - (junk_here.len() - 1)));
-                }
-            }
-            subdirs.push((p, fname, DirInfo { forced, in_repo }));
+            subdir_names.push(fname);
             continue;
         }
         if !ft.is_file() {
@@ -361,6 +533,7 @@ fn scan_dir(ctx: &Ctx, path: &Path, name: String, info: DirInfo) -> Node {
         xe.0 += size;
         xe.1 += 1;
         push_top(&mut local.largest, (size, p.clone(), c.clone()), LARGEST_KEEP);
+        all_big.push((fname.clone(), size, mtime, c.clone()));
         if size >= DUPE_MIN {
             local.dupes.entry((size, name_l.clone())).or_default().push(p.clone());
         }
@@ -371,6 +544,9 @@ fn scan_dir(ctx: &Ctx, path: &Path, name: String, info: DirInfo) -> Node {
             r.0 += 1;
             r.1 += size;
         }
+        if c == "archives" && path_l.contains("\\downloads\\") {
+            rec.dl.push((size, fname.clone(), mtime.max(born)));
+        }
         if c == "archives" && path_l.contains("\\downloads\\") && ctx.now - mtime.max(born) > 30 * 86_400 {
             local.downloads_old.0 += 1;
             local.downloads_old.1 += size;
@@ -379,40 +555,37 @@ fn scan_dir(ctx: &Ctx, path: &Path, name: String, info: DirInfo) -> Node {
         files.push(Node { name: fname, size, files: 1, newest: mtime, ..Default::default() });
     }
 
-    if !(files.is_empty() && subdirs.is_empty()) {
+    if !(files.is_empty() && subdir_names.is_empty()) {
         // Show progress on the folder being read.
         if let Ok(mut cur) = job.current.try_lock() {
             *cur = path.to_string_lossy().into_owned();
         }
     }
 
+    // What the next scan needs to skip this folder if it doesn't change.
+    rec.file_bytes = file_bytes;
+    rec.file_count = files.len() as u64;
+    rec.newest = node.newest;
+    rec.forced_bytes = forced_bytes;
+    rec.cats = local.cats.iter().map(|(k, (b, n))| (k.clone(), *b, *n)).collect();
+    rec.months = local.months.iter().flat_map(|(m, cs)| cs.iter().map(move |(c, b)| (m.clone(), c.clone(), *b))).collect();
+    rec.exts = local.exts.iter().map(|(k, (b, n))| (k.clone(), *b, *n)).collect();
+    all_big.sort_by(|a, b| b.1.cmp(&a.1));
+    rec.big = all_big.into_iter().enumerate().filter(|(i, b)| *i < 5 || b.1 >= BIG).map(|(_, b)| b).collect();
+    ctx.index.lock().unwrap().insert(path.to_path_buf(), rec);
+
     // Register junk folders found here in the shared list so their sizes can
     // be filled in as their insides are scanned; remap local indices.
-    let mut base = 0usize;
-    if !junk_here.is_empty() || !local.cats.is_empty() || forced_bytes.1 > 0 {
-        let mut acc = ctx.acc.lock().unwrap();
-        base = acc.junk.len();
-        acc.junk.extend(junk_here);
-        if let Some((_, idx)) = info.forced {
-            let j = &mut acc.junk[idx];
-            j.bytes += forced_bytes.0;
-            j.files += forced_bytes.1;
-        }
-        acc.merge(local);
-    }
-    let subdirs: Vec<(PathBuf, String, DirInfo)> = subdirs
-        .into_iter()
-        .map(|(p, n, mut i)| {
-            if let Some((c, idx)) = i.forced {
-                if idx > usize::MAX / 2 {
-                    i.forced = Some((c, base + (usize::MAX - idx)));
-                }
-            }
-            (p, n, i)
+    let subdirs = plan_subdirs(path, subdir_names, &info, in_repo, has_cargo, &mut junk_here);
+    let subdirs = commit(ctx, &info, local, junk_here, forced_bytes, subdirs);
+
+    let mut children: Vec<Node> = subdirs
+        .into_par_iter()
+        .map(|(p, n, i)| {
+            let pc = prev.and_then(|pv| pv.children.iter().find(|c| c.is_dir && c.name == n));
+            scan_dir(ctx, &p, n, i, pc)
         })
         .collect();
-
-    let mut children: Vec<Node> = subdirs.into_par_iter().map(|(p, n, i)| scan_dir(ctx, &p, n, i)).collect();
 
     files.sort_by(|a, b| b.size.cmp(&a.size));
     if files.len() > FILES_PER_DIR {
@@ -456,19 +629,13 @@ pub fn is_volume_root(path: &Path) -> bool {
     path.parent().is_none()
 }
 
-/// Start a scan on a background thread.
-pub fn start(root: PathBuf) -> Arc<ScanJob> {
-    let job = Arc::new(ScanJob {
-        root: root.clone(),
-        files: AtomicU64::new(0),
-        bytes: AtomicU64::new(0),
-        dirs: AtomicU64::new(0),
-        current: Mutex::new(String::new()),
-        cancel: AtomicBool::new(false),
-        done: AtomicBool::new(false),
-        result: Mutex::new(None),
-        started: std::time::Instant::now(),
-    });
+/// Start a scan on a background thread. With `prev` (an earlier scan of the
+/// same folder), folders that haven't changed since are reused instead of
+/// read again, unless the last full walk is over FULL_EVERY old.
+pub fn start(root: PathBuf, prev: Option<ScanResult>) -> Arc<ScanJob> {
+    let mut job = test_job(root.clone());
+    job.prev = prev.filter(|p| p.root == root && now_s() - p.full < FULL_EVERY && !p.index.is_empty());
+    let job = Arc::new(job);
     let j = job.clone();
     std::thread::Builder::new()
         .name("sift-scan".into())
@@ -481,9 +648,13 @@ pub fn start(root: PathBuf) -> Arc<ScanJob> {
     job
 }
 
+fn now_s() -> i64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
+}
+
 /// Scan synchronously (used by `start` and by tests).
 pub fn run(job: &ScanJob) -> Option<ScanResult> {
-    let started = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
+    let started = now_s();
     let root = &job.root;
     #[cfg(unix)]
     let root_dev = {
@@ -495,9 +666,12 @@ pub fn run(job: &ScanJob) -> Option<ScanResult> {
         acc: Mutex::new(Acc::default()),
         now: started,
         inodes: Mutex::new(HashSet::new()),
+        prev: job.prev.as_ref().map(|p| &p.index),
+        index: Mutex::new(HashMap::new()),
         #[cfg(unix)]
         root_dev,
     };
+    let prev_tree = job.prev.as_ref().map(|p| &p.tree);
     let name = root.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| root.display().to_string());
     let path_l = cat::norm(&root.to_string_lossy());
     let in_repo = root.ancestors().any(|a| a.join(".git").exists());
@@ -513,7 +687,7 @@ pub fn run(job: &ScanJob) -> Option<ScanResult> {
             }
             None => DirInfo { forced: None, in_repo },
         };
-        scan_dir(&ctx, root, name, info)
+        scan_dir(&ctx, root, name, info, prev_tree)
     };
     if job.cancel.load(Ordering::Relaxed) {
         return None;
@@ -534,7 +708,20 @@ pub fn run(job: &ScanJob) -> Option<ScanResult> {
         }
     }
     let analysis = finish(acc);
-    Some(ScanResult { root: root.clone(), tree, analysis, started, seconds: job.started.elapsed().as_secs_f64(), volume })
+    let reused = job.reused.load(Ordering::Relaxed);
+    let full = if reused == 0 { started } else { job.prev.as_ref().map(|p| p.full).unwrap_or(started) };
+    Some(ScanResult {
+        root: root.clone(),
+        tree,
+        analysis,
+        started,
+        seconds: job.started.elapsed().as_secs_f64(),
+        volume,
+        full,
+        read: job.dirs.load(Ordering::Relaxed),
+        reused,
+        index: ctx.index.into_inner().unwrap(),
+    })
 }
 
 fn finish(acc: Acc) -> Analysis {
@@ -584,6 +771,8 @@ pub fn test_job(root: PathBuf) -> ScanJob {
         done: AtomicBool::new(false),
         result: Mutex::new(None),
         started: std::time::Instant::now(),
+        reused: AtomicU64::new(0),
+        prev: None,
     }
 }
 
@@ -633,6 +822,74 @@ mod tests {
         assert!(!r.analysis.months.is_empty());
         assert!(job.files.load(Ordering::Relaxed) == 64);
         fs::remove_dir_all(&d).unwrap();
+    }
+
+    fn job_from(root: &Path, prev: Option<ScanResult>) -> ScanJob {
+        let mut j = test_job(root.to_path_buf());
+        j.prev = prev;
+        j
+    }
+
+    #[test]
+    fn quick_rescan_reads_only_changed_folders_and_matches_a_full_scan() {
+        let d = std::env::temp_dir().join(format!("sift-inc-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        write(&d.join("Movies/a.mkv"), 300_000);
+        write(&d.join("proj/.git/HEAD"), 10);
+        write(&d.join("proj/node_modules/pkg/index.js"), 50_000);
+        write(&d.join("Docs/x/y/z.txt"), 2_000);
+        write(&d.join("VMs/disk.vhdx"), (BIG + 1) as usize);
+        for i in 0..60 {
+            write(&d.join(format!("many/f{i}.txt")), 100 + i);
+        }
+        let r1 = run(&job_from(&d, None)).unwrap();
+        assert_eq!(r1.reused, 0);
+        assert_eq!(r1.full, r1.started);
+
+        // Nothing changed: every folder is reused, same totals.
+        let r2 = run(&job_from(&d, Some(r1.clone()))).unwrap();
+        assert_eq!(r2.read, 0, "an unchanged tree reads no folders");
+        assert_eq!((r2.tree.size, r2.tree.files), (r1.tree.size, r1.tree.files));
+        assert_eq!(r2.full, r1.full, "a quick rescan keeps the time of the last full walk");
+
+        // One new file in Docs/x, one big file grown in place (its folder's time doesn't change).
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        write(&d.join("Docs/x/new.mp4"), 120_000);
+        {
+            use std::io::Write;
+            let mut f = fs::OpenOptions::new().append(true).open(d.join("VMs/disk.vhdx")).unwrap();
+            f.write_all(&[7u8; 4096]).unwrap();
+        }
+        let r3 = run(&job_from(&d, Some(r2.clone()))).unwrap();
+        let full = run(&job_from(&d, None)).unwrap();
+        assert_eq!(r3.read, 2, "only Docs/x and VMs are read again");
+        assert_eq!((r3.tree.size, r3.tree.files), (full.tree.size, full.tree.files));
+        let cats = |r: &ScanResult| {
+            let mut v: Vec<_> = r.analysis.cats.iter().map(|(k, v)| (k.clone(), *v)).collect();
+            v.sort();
+            v
+        };
+        assert_eq!(cats(&r3), cats(&full));
+        let junk = |r: &ScanResult| r.analysis.junk.iter().map(|j| (j.path.clone(), j.bytes, j.files)).collect::<Vec<_>>();
+        assert_eq!(junk(&r3), junk(&full), "junk folders keep their sizes when reused");
+        assert_eq!(r3.analysis.largest.first(), full.analysis.largest.first());
+        let many = r3.tree.children.iter().find(|c| c.name == "many").unwrap();
+        assert_eq!(many.children.len(), FILES_PER_DIR, "reused folders keep their file nodes");
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// `SIFT_BENCH_DIR=F:\dev cargo test --release bench_quick_rescan -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn bench_quick_rescan() {
+        let d = PathBuf::from(std::env::var("SIFT_BENCH_DIR").expect("set SIFT_BENCH_DIR"));
+        let t = std::time::Instant::now();
+        let full = run(&job_from(&d, None)).unwrap();
+        let tf = t.elapsed();
+        let t = std::time::Instant::now();
+        let quick = run(&job_from(&d, Some(full.clone()))).unwrap();
+        let tq = t.elapsed();
+        println!("full: {} folders, {} files in {:.2?}; quick: read {} reused {} in {:.2?}; sizes {} vs {}", full.read, full.tree.files, tf, quick.read, quick.reused, tq, full.tree.size, quick.tree.size);
     }
 
     #[test]
