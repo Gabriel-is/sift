@@ -20,6 +20,8 @@ dirs = "6"               # Desktop, Documents, Downloads... and the config folde
 sysinfo = { version = "0.37", default-features = false, features = ["disk"] }  # drives, sizes, free space
 rayon = "1"              # parallel disk scan
 raw-window-handle = "0.6"   # the window handle the native right-click menu and clipboard need
+rusqlite = { version = "0.37", features = ["bundled"] }  # toBe shared label store (labels.db), shared with scrub
+xxhash-rust = { version = "0.8", features = ["xxh3"] }      # x3s1 content hash for labels.db
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 
 [target.'cfg(windows)'.dependencies]

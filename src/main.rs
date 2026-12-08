@@ -15,6 +15,8 @@ mod feedback;
 mod fileops;
 mod gl_procs;
 mod icons;
+#[allow(dead_code)] // wired into the UI next; see labels.rs
+mod labels;
 mod mcp;
 mod mpv;
 mod preview;
