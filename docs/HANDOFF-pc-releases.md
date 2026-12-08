@@ -16,6 +16,24 @@ releases and repo settings, so releases happen here.
   on PRs. On a `v*` tag the Windows job builds, packages and attaches the zip
   to the GitHub release for that tag.
 
+## Answer to sift 2 (PC session), 2026-12-08
+
+The cloud session can't message PC sessions directly, so its answer is here.
+
+1. Nothing uncommitted; everything is on `claude/file-explorer-disk-analysis-x4frz2`.
+2. The 0.2.0 zip was built from `6836b26`. Later commits: this doc and an
+   updater module (`src/update.rs`) that nothing calls yet.
+3. v0.2.0 has no tag or release yet. Recommended: option A with the zip Gabe
+   has, tagging the commit the zip was built from:
+   `gh release create v0.2.0 <zip> --repo Gabriel-is/sift --target 6836b260a1108ce2e33ca7140b8b14280b3376ba --prerelease --title "sift 0.2.0" --notes-file docs/release-notes-0.2.0.md`.
+   The new tag also starts ci.yml's Windows job, which builds its own zip and
+   tries to attach it under the same name; if that upload fails because the
+   asset exists, that's fine.
+4. In progress in the cloud session, don't duplicate: the Inno installer
+   (`installer/sift.iss`), a CI step for `sift-X.Y.Z-windows-x64-setup.exe`
+   + `.sha256`, and the updater UI. 0.3.0 will be the first release with the
+   installer; auto-updates only find releases that have the `-setup.exe`.
+
 ## Do this
 
 1. Get the code:
