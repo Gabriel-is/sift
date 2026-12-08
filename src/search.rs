@@ -1,0 +1,368 @@
+//! Fast name search.
+//!
+//! A search walks folders on many threads at once (disk reads overlap, so an
+//! SSD answers far faster than one folder at a time), and keeps every name it
+//! saw in memory. The next search over the same place filters that list
+//! instead of touching the disk: typing in "Search This PC" a second time is
+//! instant. A search that starts while a walk is still running reads the
+//! walk's results as they come in rather than starting a second one.
+//!
+//! Lists older than a minute are refreshed in the background (the old one
+//! keeps answering until the new one is complete); files deleted since are
+//! dropped when results are shown, files added show up after the refresh.
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::Sender;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime};
+
+use eframe::egui;
+use rayon::prelude::*;
+
+use crate::entries::{self, Entry};
+
+/// More than this many results stops the search (the list stays usable).
+pub const MAX_RESULTS: usize = 20_000;
+/// A finished list this old is refreshed in the background on the next search.
+const REFRESH_AFTER: Duration = Duration::from_secs(60);
+/// Walk threads: reading folders waits on the disk, not the CPU, so more
+/// threads than cores keeps an SSD's queue full.
+const WALK_THREADS: usize = 16;
+
+/// One folder's contents as the walk saw them.
+pub struct Chunk {
+    pub dir: PathBuf,
+    pub items: Vec<Item>,
+}
+
+pub struct Item {
+    pub name: Box<str>,
+    pub size: u64,
+    pub modified: Option<SystemTime>,
+    pub is_dir: bool,
+    pub hidden: bool,
+    pub readonly: bool,
+    pub is_link: bool,
+}
+
+/// A walk of some folders, running or finished.
+pub struct Walk {
+    pub roots: Vec<PathBuf>,
+    pub chunks: Mutex<Vec<Arc<Chunk>>>,
+    pub done: AtomicBool,
+    pub scanned: Arc<AtomicU64>,
+    pub started: Instant,
+    pub finished: Mutex<Option<Instant>>,
+}
+
+impl Walk {
+    fn start(roots: Vec<PathBuf>) -> Arc<Walk> {
+        let w = Arc::new(Walk {
+            roots,
+            chunks: Mutex::new(Vec::new()),
+            done: AtomicBool::new(false),
+            scanned: Arc::new(AtomicU64::new(0)),
+            started: Instant::now(),
+            finished: Mutex::new(None),
+        });
+        let w2 = w.clone();
+        std::thread::spawn(move || {
+            let walk = w2;
+            let pool = rayon::ThreadPoolBuilder::new().num_threads(WALK_THREADS).build();
+            let run = |s: &rayon::Scope<'_>| {
+                for r in &walk.roots {
+                    let (r, w) = (r.clone(), walk.clone());
+                    s.spawn(move |s| visit(s, w, r));
+                }
+            };
+            match pool {
+                Ok(p) => p.scope(run),
+                Err(_) => rayon::scope(run),
+            }
+            *walk.finished.lock().unwrap() = Some(Instant::now());
+            walk.done.store(true, Ordering::Release);
+        });
+        w
+    }
+
+    fn covers(&self, dir: &Path) -> bool {
+        self.roots.iter().any(|r| dir.starts_with(r))
+    }
+
+    fn stale(&self) -> bool {
+        self.finished.lock().unwrap().is_some_and(|t| t.elapsed() > REFRESH_AFTER)
+    }
+}
+
+fn visit(s: &rayon::Scope<'_>, walk: Arc<Walk>, dir: PathBuf) {
+    let Ok(rd) = std::fs::read_dir(&dir) else { return };
+    let mut items = Vec::new();
+    for de in rd.flatten() {
+        let Ok(ft) = de.file_type() else { continue };
+        let name = de.file_name().to_string_lossy().into_owned();
+        let is_link = ft.is_symlink();
+        let is_dir = ft.is_dir();
+        if is_dir && !is_link && !skip_dir(&dir, &name) {
+            let (p, w) = (de.path(), walk.clone());
+            s.spawn(move |s| visit(s, w, p));
+        }
+        // On Windows this comes from the folder listing itself (no extra open).
+        let meta = de.metadata().ok();
+        let e = meta.as_ref().map(|m| Entry::from_meta(PathBuf::new(), name.clone(), m, is_link));
+        items.push(Item {
+            size: e.as_ref().map_or(0, |e| e.size),
+            modified: e.as_ref().and_then(|e| e.modified),
+            hidden: e.as_ref().is_some_and(|e| e.hidden),
+            readonly: e.as_ref().is_some_and(|e| e.readonly),
+            name: name.into_boxed_str(),
+            is_dir,
+            is_link,
+        });
+    }
+    walk.scanned.fetch_add(items.len() as u64, Ordering::Relaxed);
+    walk.chunks.lock().unwrap().push(Arc::new(Chunk { dir, items }));
+}
+
+/// Folders a name search never needs to enter.
+fn skip_dir(parent: &Path, name: &str) -> bool {
+    if cfg!(windows) {
+        return matches!(name, "$Recycle.Bin" | "System Volume Information" | "$WinREAgent" | "Config.Msi");
+    }
+    parent == Path::new("/") && matches!(name, "proc" | "sys" | "dev" | "run" | "snap" | "tmp")
+}
+
+/// The walk of every drive ("This PC") and the last walk of a single folder.
+struct Cache {
+    pc: Option<Arc<Walk>>,
+    pc_next: Option<Arc<Walk>>,
+    folder: Option<Arc<Walk>>,
+}
+
+static CACHE: Mutex<Cache> = Mutex::new(Cache { pc: None, pc_next: None, folder: None });
+
+/// Drop roots that sit inside another root (Linux mounts under `/`).
+pub fn top_roots(mut roots: Vec<PathBuf>) -> Vec<PathBuf> {
+    roots.sort();
+    roots.dedup();
+    let all = roots.clone();
+    roots.retain(|r| !all.iter().any(|o| o != r && r.starts_with(o)));
+    roots
+}
+
+/// The walk to answer a search of `roots` (every drive): the cached one,
+/// a running one, or a new one. A stale finished walk still answers while
+/// its replacement runs.
+fn pc_walk(roots: &[PathBuf]) -> Arc<Walk> {
+    let roots = top_roots(roots.to_vec());
+    let mut c = CACHE.lock().unwrap();
+    if let Some(n) = &c.pc_next {
+        if n.done.load(Ordering::Acquire) {
+            c.pc = c.pc_next.take();
+        }
+    }
+    match &c.pc {
+        Some(w) if w.roots == roots => {
+            let w = w.clone();
+            if w.stale() && c.pc_next.is_none() {
+                c.pc_next = Some(Walk::start(roots));
+            }
+            w
+        }
+        _ => {
+            let w = Walk::start(roots);
+            c.pc = Some(w.clone());
+            c.pc_next = None;
+            w
+        }
+    }
+}
+
+/// Start listing every drive ahead of a search (the search box got focus on
+/// This PC), so the first search is fast too.
+pub fn warm(roots: &[PathBuf]) {
+    if !roots.is_empty() {
+        let _ = pc_walk(roots);
+    }
+}
+
+/// The walk to answer a search below `dir`: the drives' list if it covers
+/// `dir`, else a fresh (or recent) walk of `dir` itself.
+fn folder_walk(dir: &Path) -> Arc<Walk> {
+    let mut c = CACHE.lock().unwrap();
+    if let Some(w) = &c.pc {
+        if w.covers(dir) && !w.stale() {
+            return w.clone();
+        }
+    }
+    if let Some(w) = &c.folder {
+        if w.covers(dir) && (!w.done.load(Ordering::Acquire) || !w.stale()) {
+            return w.clone();
+        }
+    }
+    let w = Walk::start(vec![dir.to_path_buf()]);
+    c.folder = Some(w.clone());
+    w
+}
+
+/// A search typed by the user, ready to test names against: words lowered once.
+pub struct Matcher {
+    words: Vec<(String, bool)>,
+}
+
+impl Matcher {
+    pub fn new(query: &str) -> Matcher {
+        Matcher { words: query.split_whitespace().map(|w| { let w = w.to_lowercase(); let wild = w.contains('*') || w.contains('?'); (w, wild) }).collect() }
+    }
+
+    pub fn matches(&self, name: &str) -> bool {
+        if self.words.is_empty() {
+            return false;
+        }
+        let lower;
+        let name = if name.bytes().any(|b| b.is_ascii_uppercase() || b >= 0x80) {
+            lower = name.to_lowercase();
+            lower.as_str()
+        } else {
+            name
+        };
+        self.words.iter().all(|(w, wild)| if *wild { entries::wildcard(name, w) } else { name.contains(w.as_str()) })
+    }
+}
+
+/// What a running search reports back to its tab.
+pub struct Progress {
+    pub scanned: Arc<AtomicU64>,
+    pub done: Arc<AtomicBool>,
+    /// How long the search took, in ms, once done.
+    pub took_ms: Arc<AtomicU64>,
+    pub capped: Arc<AtomicBool>,
+}
+
+/// Search for `query` in every drive (`scope` None, `roots` = the drives) or
+/// below `scope`. Results arrive on `tx` in batches.
+pub fn start(query: &str, scope: Option<PathBuf>, roots: &[PathBuf], tx: Sender<Vec<Entry>>, cancel: Arc<AtomicBool>, ctx: egui::Context) -> Progress {
+    let walk = match &scope {
+        Some(d) => folder_walk(d),
+        None => pc_walk(roots),
+    };
+    let done = Arc::new(AtomicBool::new(false));
+    let took_ms = Arc::new(AtomicU64::new(0));
+    let capped = Arc::new(AtomicBool::new(false));
+    let progress = Progress { scanned: walk.scanned.clone(), done: done.clone(), took_ms: took_ms.clone(), capped: capped.clone() };
+    let m = Matcher::new(query);
+    std::thread::spawn(move || {
+        let t0 = Instant::now();
+        let mut seen = 0;
+        let mut found = 0usize;
+        loop {
+            if cancel.load(Ordering::Relaxed) {
+                return;
+            }
+            let walk_done = walk.done.load(Ordering::Acquire);
+            let new: Vec<Arc<Chunk>> = walk.chunks.lock().unwrap()[seen..].to_vec();
+            seen += new.len();
+            let batch: Vec<Entry> = new
+                .par_iter()
+                .filter(|c| scope.as_ref().is_none_or(|s| c.dir.starts_with(s)))
+                .flat_map_iter(|c| {
+                    c.items.iter().filter(|it| m.matches(&it.name)).map(|it| to_entry(&c.dir, it))
+                })
+                .collect();
+            if !batch.is_empty() {
+                found += batch.len();
+                if tx.send(batch).is_err() {
+                    return;
+                }
+                ctx.request_repaint();
+            }
+            if found >= MAX_RESULTS {
+                capped.store(true, Ordering::Relaxed);
+                break;
+            }
+            if walk_done && seen == walk.chunks.lock().unwrap().len() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(if found == 0 { 30 } else { 120 }));
+        }
+        took_ms.store(t0.elapsed().as_millis() as u64, Ordering::Relaxed);
+        done.store(true, Ordering::Release);
+        ctx.request_repaint();
+    });
+    progress
+}
+
+fn to_entry(dir: &Path, it: &Item) -> Entry {
+    let name = it.name.to_string();
+    let ext = if it.is_dir { String::new() } else { entries::ext_of(&name) };
+    Entry {
+        path: dir.join(&*it.name),
+        kind: entries::kind_of(&ext, it.is_dir),
+        size: it.size,
+        modified: it.modified,
+        created: None,
+        name,
+        is_dir: it.is_dir,
+        hidden: it.hidden,
+        readonly: it.readonly,
+        is_link: it.is_link,
+        ext,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn matcher_words_and_wildcards() {
+        let m = Matcher::new("Holiday 2024");
+        assert!(m.matches("holiday photos 2024.jpg"));
+        assert!(m.matches("2024 HOLIDAY"));
+        assert!(!m.matches("holiday 2023"));
+        let m = Matcher::new("*.MKV");
+        assert!(m.matches("Show S01E01.mkv"));
+        assert!(!m.matches("mkv notes.txt"));
+        assert!(!Matcher::new("  ").matches("anything"));
+        assert!(Matcher::new("café").matches("Le Café.txt"));
+    }
+
+    #[test]
+    fn nested_roots_collapse() {
+        let r = top_roots(vec!["/home".into(), "/".into(), "/mnt/d".into(), "/".into()]);
+        assert_eq!(r, vec![PathBuf::from("/")]);
+        let r = top_roots(vec!["C:\\".into(), "D:\\".into()]);
+        assert_eq!(r.len(), 2);
+    }
+
+    fn collect(scope: Option<PathBuf>, roots: &[PathBuf], q: &str) -> (Vec<Entry>, bool) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let p = start(q, scope, roots, tx, Arc::new(AtomicBool::new(false)), egui::Context::default());
+        let t = Instant::now();
+        while !p.done.load(Ordering::Acquire) && t.elapsed() < Duration::from_secs(20) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        (rx.try_iter().flatten().collect(), p.capped.load(Ordering::Relaxed))
+    }
+
+    #[test]
+    fn finds_files_deep_and_reuses_the_walk() {
+        let d = std::env::temp_dir().join(format!("sift-search-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("a/b/c")).unwrap();
+        std::fs::write(d.join("a/b/c/Needle one.txt"), "x").unwrap();
+        std::fs::write(d.join("a/needle-two.mkv"), "xy").unwrap();
+        std::fs::write(d.join("a/b/hay.txt"), "x").unwrap();
+        let (r, capped) = collect(None, &[d.clone()], "needle");
+        assert!(!capped);
+        let mut names: Vec<_> = r.iter().map(|e| e.name.clone()).collect();
+        names.sort();
+        assert_eq!(names, ["Needle one.txt", "needle-two.mkv"]);
+        assert_eq!(r.iter().find(|e| e.name == "needle-two.mkv").unwrap().size, 2);
+        // A folder inside the cached drive walk is answered from it, scoped.
+        let (r, _) = collect(Some(d.join("a/b")), &[], "needle");
+        assert_eq!(r.len(), 1);
+        assert_eq!(r[0].path, d.join("a/b/c/Needle one.txt"));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}

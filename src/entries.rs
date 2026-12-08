@@ -268,7 +268,7 @@ pub fn matches_filter(name: &str, filter: &str) -> bool {
 
 /// Glob match where the pattern may match anywhere unless anchored by its
 /// own `*`s: `*.mkv` means "ends with .mkv", `ep?` means "contains ep + one char".
-fn wildcard(text: &str, pat: &str) -> bool {
+pub fn wildcard(text: &str, pat: &str) -> bool {
     let pat = if pat.starts_with('*') { pat.to_string() } else { format!("*{pat}") };
     let pat = if pat.ends_with('*') || pat.contains('.') { pat } else { format!("{pat}*") };
     glob(text.as_bytes(), pat.as_bytes())

@@ -25,7 +25,7 @@ const HEADER_H: f32 = 26.0;
 impl App {
     pub fn files_view(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let th = self.theme;
-        if self.tab_ref().loc == Location::Computer {
+        if self.tab_ref().loc == Location::Computer && self.tab_ref().search.is_none() {
             self.computer_view(ui);
             return;
         }
@@ -40,7 +40,7 @@ impl App {
         }
         if tab.visible.is_empty() && tab.search.as_ref().is_none_or(|s| s.done.load(std::sync::atomic::Ordering::Relaxed)) {
             let (title, body) = if tab.search.is_some() {
-                ("No results", "Nothing below this folder matches.".to_string())
+                ("No results", if tab.loc == Location::Computer { "Nothing on this PC matches.".to_string() } else { "Nothing below this folder matches.".to_string() })
             } else if !tab.filter.is_empty() {
                 ("No matches", format!("Nothing here matches \"{}\". Press Enter to search subfolders too.", tab.filter))
             } else {

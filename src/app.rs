@@ -103,6 +103,8 @@ pub struct App {
     pub space: SpaceState,
     pub address_edit: Option<String>,
     pub focus_search: bool,
+    /// When to start the search typed so far (search-as-you-type, debounced).
+    pub search_due: Option<f64>,
     pub image_preview: Option<(PathBuf, Option<egui::TextureHandle>)>,
     pub text_preview: Option<(PathBuf, String)>,
     /// Boxed so its address is stable for mpv's repaint callbacks.
@@ -201,6 +203,7 @@ impl App {
             space: SpaceState::default(),
             address_edit: None,
             focus_search: false,
+            search_due: None,
             image_preview: None,
             text_preview: None,
             repaint,
@@ -404,8 +407,15 @@ impl App {
                     self.tab().go(Location::Folder(p.clone()), ctx);
                     self.settings.remember_recent(&p);
                     self.save_soon();
-                } else if let Err(e) = shell::open(&p) {
-                    self.toast(format!("{e:#}"));
+                } else {
+                    // Video and audio open in scrub when it's installed
+                    // (Windows would hand an MP3 to Media Player).
+                    let ext = entries::ext_of(&p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default());
+                    let media = matches!(entries::kind_of(&ext, false), entries::Kind::Video | entries::Kind::Audio);
+                    let r = if media && shell::scrub_exe().is_some() { shell::open_in_scrub(&p) } else { shell::open(&p) };
+                    if let Err(e) = r {
+                        self.toast(format!("{e:#}"));
+                    }
                 }
             }
             Action::OpenNewTab(p) => {
@@ -1056,35 +1066,62 @@ impl App {
     fn search_box(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, width: f32) {
         let th = self.theme;
         let hint = format!("Search {}", truncate(&self.tab_ref().loc.title(), 18));
-        let (sort, hidden) = (self.settings.sort, self.settings.show_hidden);
+        let hidden = self.settings.show_hidden;
         let focus = std::mem::take(&mut self.focus_search);
+        let roots: Vec<PathBuf> = self.drives.iter().map(|d| d.mount.clone()).collect();
+        let now = self.now;
         let tab = &mut self.tabs[self.active];
+        let pc = tab.loc == Location::Computer;
         let mut text = tab.filter.clone();
         let resp = ui.add_sized(vec2(width, 30.0), egui::TextEdit::singleline(&mut text).hint_text(hint).margin(egui::Margin { left: 10, right: 28, top: 6, bottom: 6 }));
         icons::paint(ui.painter(), egui::Rect::from_center_size(resp.rect.right_center() - vec2(16.0, 0.0), vec2(14.0, 14.0)), Icon::Search, th.text_faint);
         if focus {
             resp.request_focus();
         }
+        // On This PC, start listing every drive as soon as the box is used,
+        // so the first search is quick too.
+        if pc && (resp.gained_focus() || focus) {
+            crate::search::warm(&roots);
+        }
         if resp.changed() {
             tab.filter = text.clone();
-            if tab.search.is_some() && text.is_empty() {
-                tab.reload(ctx);
+            if text.trim().is_empty() {
+                self.search_due = None;
+                if tab.search.is_some() {
+                    tab.reload(ctx);
+                }
+            } else if pc || tab.search.is_some() {
+                // This PC (and a search already showing) searches as you type.
+                self.search_due = Some(now + 0.18);
+                ctx.request_repaint_after(std::time::Duration::from_millis(200));
             }
             tab.refilter(hidden);
         }
         // Enter searches subfolders too.
         if resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) && !text.trim().is_empty() {
-            tab.start_search(text.trim().to_string(), ctx);
-            let _ = sort;
+            self.search_due = None;
+            tab.start_search(text.trim().to_string(), ctx, &roots);
         }
         if resp.has_focus() && ui.input(|i| i.key_pressed(Key::Escape)) {
             tab.filter.clear();
+            self.search_due = None;
             if tab.search.is_some() {
                 tab.reload(ctx);
             }
             tab.refilter(hidden);
         }
-        resp.on_hover_text("Filters this folder as you type. Press Enter to search subfolders too.");
+        if let Some(t) = self.search_due {
+            if now >= t {
+                self.search_due = None;
+                let q = tab.filter.trim().to_string();
+                if !q.is_empty() {
+                    tab.start_search(q, ctx, &roots);
+                }
+            } else {
+                ctx.request_repaint_after(std::time::Duration::from_millis(30));
+            }
+        }
+        resp.on_hover_text(if pc { "Searches every drive as you type." } else { "Filters this folder as you type. Press Enter to search subfolders too." });
     }
 
     fn sidebar(&mut self, ui: &mut egui::Ui) {
@@ -1206,7 +1243,13 @@ impl App {
             }
             if let Some(s) = &t.search {
                 let done = s.done.load(std::sync::atomic::Ordering::Relaxed);
-                parts.push(if done { "search finished".into() } else { format!("searching… {} looked at", s.scanned.load(std::sync::atomic::Ordering::Relaxed)) });
+                let o = std::sync::atomic::Ordering::Relaxed;
+                parts.push(if done {
+                    let capped = if s.capped.load(o) { format!(" (first {})", crate::search::MAX_RESULTS) } else { String::new() };
+                    format!("searched {} items in {:.2} s{capped}", s.scanned.load(o), s.took_ms.load(o) as f64 / 1000.0)
+                } else {
+                    format!("searching… {} looked at", s.scanned.load(o))
+                });
             }
             ui.label(RichText::new(parts.join("     ")).color(th.text_weak).small());
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -1485,6 +1528,7 @@ impl eframe::App for App {
         for a in std::mem::take(&mut self.actions) {
             self.apply(a, ctx);
         }
+        crate::surface::end_frame(frame.gl().map(|g| &**g));
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {

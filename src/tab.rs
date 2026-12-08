@@ -46,6 +46,8 @@ pub struct Search {
     pub cancel: Arc<AtomicBool>,
     pub done: Arc<AtomicBool>,
     pub scanned: Arc<std::sync::atomic::AtomicU64>,
+    pub took_ms: Arc<std::sync::atomic::AtomicU64>,
+    pub capped: Arc<AtomicBool>,
 }
 
 impl Drop for Search {
@@ -401,49 +403,22 @@ impl Tab {
         }
     }
 
-    /// Search this folder and everything below it.
-    pub fn start_search(&mut self, query: String, ctx: &egui::Context) {
-        let Some(root) = self.loc.folder().map(Path::to_path_buf) else { return };
+    /// Search this folder and everything below it, or every drive (`roots`)
+    /// on This PC. See `search.rs`.
+    pub fn start_search(&mut self, query: String, ctx: &egui::Context, roots: &[PathBuf]) {
+        let scope = self.loc.folder().map(Path::to_path_buf);
+        if scope.is_none() && roots.is_empty() {
+            return;
+        }
         let (tx, rx) = channel();
         let cancel = Arc::new(AtomicBool::new(false));
-        let done = Arc::new(AtomicBool::new(false));
-        let scanned = Arc::new(std::sync::atomic::AtomicU64::new(0));
-        let (c2, d2, s2, q2, ctx2) = (cancel.clone(), done.clone(), scanned.clone(), query.clone(), ctx.clone());
-        std::thread::spawn(move || {
-            let mut stack = vec![root];
-            let mut batch = Vec::new();
-            let mut last = std::time::Instant::now();
-            while let Some(dir) = stack.pop() {
-                if c2.load(Ordering::Relaxed) {
-                    break;
-                }
-                let Ok(list) = entries::list_dir(&dir) else { continue };
-                for e in list {
-                    s2.fetch_add(1, Ordering::Relaxed);
-                    if e.is_dir && !e.is_link {
-                        stack.push(e.path.clone());
-                    }
-                    if entries::matches_filter(&e.name, &q2) {
-                        batch.push(e);
-                    }
-                }
-                if !batch.is_empty() && last.elapsed().as_millis() > 150 {
-                    if tx.send(std::mem::take(&mut batch)).is_err() {
-                        return;
-                    }
-                    ctx2.request_repaint();
-                    last = std::time::Instant::now();
-                }
-            }
-            let _ = tx.send(batch);
-            d2.store(true, Ordering::Relaxed);
-            ctx2.request_repaint();
-        });
+        let p = crate::search::start(&query, scope, roots, tx, cancel.clone(), ctx.clone());
         self.entries.clear();
         self.visible.clear();
         self.selected.clear();
         self.focus = None;
-        self.search = Some(Search { query, rx, cancel, done, scanned });
+        self.error = None;
+        self.search = Some(Search { query, rx, cancel, done: p.done, scanned: p.scanned, took_ms: p.took_ms, capped: p.capped });
     }
 }
 

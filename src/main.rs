@@ -16,6 +16,7 @@ mod gl_procs;
 mod icons;
 mod mpv;
 mod preview;
+mod search;
 mod settings;
 mod shell;
 mod space;
@@ -37,6 +38,16 @@ fn main() -> eframe::Result<()> {
     if let Some(i) = icon {
         viewport = viewport.with_icon(i);
     }
-    let options = eframe::NativeOptions { viewport, renderer: eframe::Renderer::Glow, vsync: true, ..Default::default() };
+    let options = eframe::NativeOptions {
+        viewport,
+        renderer: eframe::Renderer::Glow,
+        // No GL vsync on Windows: with it, NVIDIA shows clear-only (blank)
+        // frames when a video frame is drawn while other textures upload
+        // (thumbnails), which reads as flicker. scrub hit the same wall; frames
+        // are paced to the display by `surface::pace` instead. SIFT_VSYNC=1
+        // restores GL vsync.
+        vsync: std::env::var_os("SIFT_VSYNC").is_some() || !cfg!(windows),
+        ..Default::default()
+    };
     eframe::run_native("sift", options, Box::new(move |cc| Ok(Box::new(app::App::new(cc, start)))))
 }

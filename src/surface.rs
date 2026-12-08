@@ -103,3 +103,110 @@ unsafe fn reset_gl(gl: &glow::Context) {
     gl.disable(glow::RASTERIZER_DISCARD);
     gl.color_mask(true, true, true, true);
 }
+
+/// End of a frame: put GL back the way egui's painter wants it (in case a
+/// player left something bound), then wait for the display's next refresh.
+/// Call last in `update`, on the GL thread.
+pub fn end_frame(gl: Option<&glow::Context>) {
+    if let Some(gl) = gl {
+        unsafe {
+            if gl.get_parameter_i32(glow::FRAMEBUFFER_BINDING) != 0 {
+                reset_gl(gl);
+            }
+        }
+    }
+    pace();
+}
+
+/// Frame pacing without GL vsync (see main.rs), ported from scrub: let each
+/// frame go just after a vblank, one per refresh, using the compositor's
+/// timing and a high-resolution waitable timer. A free-running timer at
+/// "about" the refresh rate drifts against the display: every so often two
+/// frames land in one refresh and none in the next, which shows as a stutter.
+/// (DwmFlush waits two refreshes too often.) SIFT_NO_PACE=1: uncapped.
+pub fn pace() {
+    #[cfg(windows)]
+    {
+        use std::time::Duration;
+        use windows::Win32::Graphics::Dwm::{DwmGetCompositionTimingInfo, DWM_TIMING_INFO};
+        use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if !*ON.get_or_init(|| std::env::var_os("SIFT_VSYNC").is_none() && std::env::var_os("SIFT_NO_PACE").is_none()) {
+            return;
+        }
+        thread_local! {
+            // (when the last frame was let go, QPC ticks; ticks per second; timer handle)
+            static ST: std::cell::Cell<(i64, i64, isize)> = const { std::cell::Cell::new((0, 0, 0)) };
+            // (read at, vblank, period): the compositor's timing, read about once a second.
+            static DWM: std::cell::Cell<(i64, i64, i64)> = const { std::cell::Cell::new((0, 0, 0)) };
+        }
+        let qpc = || {
+            let mut q = 0i64;
+            unsafe {
+                let _ = QueryPerformanceCounter(&mut q);
+            }
+            q
+        };
+        ST.with(|st| {
+            let (last, mut freq, mut timer) = st.get();
+            if freq == 0 {
+                unsafe {
+                    let _ = QueryPerformanceFrequency(&mut freq);
+                }
+                freq = freq.max(1);
+            }
+            let now = qpc();
+            let (read_at, vb, per) = DWM.with(|d| d.get());
+            let (ok, vblank, period) = if read_at > 0 && now - read_at < freq && per > 0 {
+                (true, vb, per)
+            } else {
+                let mut ti = DWM_TIMING_INFO { cbSize: std::mem::size_of::<DWM_TIMING_INFO>() as u32, ..Default::default() };
+                let ok = unsafe { DwmGetCompositionTimingInfo(windows::Win32::Foundation::HWND::default(), &mut ti) }.is_ok();
+                let r = (ok, ti.qpcVBlank as i64, ti.qpcRefreshPeriod as i64);
+                DWM.with(|d| d.set((now, r.1, r.2)));
+                r
+            };
+            // A frame that already took a whole refresh goes out at once.
+            let late = ok && last > 0 && period > 0 && now - last >= period;
+            let target = if late {
+                now
+            } else if ok && period > freq / 500 && period < freq / 20 && vblank > 0 {
+                let base = vblank + freq / 1000; // 1 ms after the vblank
+                let k = if now >= base { (now - base) / period + 1 } else { 0 };
+                let mut t = base + k * period;
+                while last > 0 && t - last < period / 2 {
+                    t += period; // never two frames in one refresh
+                }
+                t
+            } else {
+                (last + freq / 60).max(now) // no timing info: plain 60 Hz cap
+            };
+            if target > now {
+                let wait = Duration::from_nanos(((target - now) as i128 * 1_000_000_000 / freq as i128) as u64);
+                if timer == 0 {
+                    timer = unsafe {
+                        windows::Win32::System::Threading::CreateWaitableTimerExW(
+                            None,
+                            windows::core::PCWSTR::null(),
+                            windows::Win32::System::Threading::CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                            0x1F0003, // TIMER_ALL_ACCESS
+                        )
+                    }
+                    .map(|h| h.0 as isize)
+                    .unwrap_or(-1);
+                }
+                let due = -((wait.as_nanos() / 100) as i64); // relative, 100 ns units
+                let waited = timer > 0
+                    && unsafe {
+                        let h = windows::Win32::Foundation::HANDLE(timer as *mut core::ffi::c_void);
+                        windows::Win32::System::Threading::SetWaitableTimer(h, &due, 0, None, None, false).is_ok()
+                            && windows::Win32::System::Threading::WaitForSingleObject(h, 100).0 == 0
+                    };
+                if !waited {
+                    std::thread::sleep(wait);
+                }
+            }
+            st.set((qpc(), freq, timer));
+        });
+    }
+}
