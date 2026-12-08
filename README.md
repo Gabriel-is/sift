@@ -36,6 +36,18 @@ Open with, search, drag and drop with Explorer) and adds:
   summary, cleanup ideas, search results, compression estimates) has Copy
   (readable text) and Copy for agents (JSON: `kind`, `path`, `generated`,
   `trees_version`, `data`), the same formats the MCP tools answer in.
+- **Sharing on the home network** (Tools → Share on home network, off
+  until you turn it on): right-click a file → Copy share link gives a link
+  anyone on the Wi-Fi can open in a browser to download it ("too big for a
+  text message, here's a trees link"); links last 24 hours, survive restarts
+  and can be revoked in Tools → Shared links. Send to trees offers a file to
+  another computer running trees (found over mDNS); it accepts and pulls the
+  file into Downloads, resuming if interrupted, and can pass it on. Tools →
+  Phone shows a QR code for a page where a phone uploads into Downloads and
+  downloads what's shared. Every request except a share link needs the home
+  key (computers that send to each other use the same one); tokens are 128-bit
+  random and map to one stored file; wrong keys lock an address out. Plain
+  HTTP on the home network for now: encryption is a planned follow-up.
 - **Install and updates**: `trees-X.Y.Z-windows-x64-setup.exe` installs per
   user (no admin), adds Start menu, "Open in trees" on folders, and an
   optional desktop icon. Installed copies check GitHub releases, download

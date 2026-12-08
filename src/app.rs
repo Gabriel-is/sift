@@ -24,6 +24,7 @@ mod folders;
 pub use folders::shows_face;
 mod menubar;
 mod searchbox;
+mod sharing;
 mod tags;
 mod treemap;
 pub use tags::LabelQuery;
@@ -75,6 +76,10 @@ pub enum Action {
     Subtree(PathBuf),
     /// Estimate how much these would shrink compressed (a small window).
     Compress(Vec<PathBuf>),
+    /// Copy a home-network share link for one file (share/).
+    ShareLink(PathBuf),
+    /// Offer one file to another trees on the home network (a device id).
+    SendTo { path: PathBuf, device: String },
 }
 
 pub enum Confirm {
@@ -167,6 +172,8 @@ pub struct App {
     pub estimates: HashMap<Vec<PathBuf>, Arc<crate::compress::Job>>,
     /// The estimate shown in the small window (right-click → Compression estimate).
     pub est_window: Option<Vec<PathBuf>>,
+    /// Home-network sharing windows and prompts (app/sharing.rs).
+    pub share: sharing::ShareUi,
 }
 
 impl App {
@@ -296,9 +303,10 @@ impl App {
             tm: Default::default(),
             estimates: HashMap::new(),
             est_window: None,
+            share: Default::default(),
         };
         // For captures and screenshots: open a view of the start folder
-        // (TREES_OPEN_VIEW=treemap, treemap-list, subtree, compress or search:<text>).
+        // (TREES_OPEN_VIEW=treemap, treemap-list, subtree, compress, shared-links, phone or search:<text>).
         if let (Some(v), Some(dir)) = (std::env::var("TREES_OPEN_VIEW").ok(), app.current_dir()) {
             match v.as_str() {
                 "treemap" => app.actions.push(Action::TreeMap(dir)),
@@ -311,6 +319,8 @@ impl App {
                 }
                 "subtree" => app.actions.push(Action::Subtree(dir)),
                 "compress" => app.actions.push(Action::Compress(vec![dir])),
+                "shared-links" => app.share.links_open = true,
+                "phone" => app.share.phone_open = true,
                 _ => {
                     if let Some(q) = v.strip_prefix("search:") {
                         app.tab().filter = q.to_string();
@@ -598,7 +608,16 @@ impl App {
                 if paths.is_empty() {
                     return;
                 }
-                match shell::context_menu(self.hwnd, &paths, extended) {
+                let devices: Vec<(String, String)> = crate::share::devices().into_iter().map(|d| (d.id, d.name)).collect();
+                let sharing = shell::ShareItems { on: self.settings.share_on, devices: devices.iter().map(|d| d.1.clone()).collect() };
+                match shell::context_menu(self.hwnd, &paths, extended, &sharing) {
+                    MenuOutcome::ShareLink => self.apply(Action::ShareLink(paths[0].clone()), ctx),
+                    MenuOutcome::SendTo(i) => {
+                        if let Some((id, _)) = devices.get(i) {
+                            self.apply(Action::SendTo { path: paths[0].clone(), device: id.clone() }, ctx);
+                        }
+                    }
+                    MenuOutcome::ShareOff => self.toast("Turn on Tools → Share on home network to send files to other computers"),
                     MenuOutcome::Rename => self.apply(Action::Rename(paths[0].clone()), ctx),
                     MenuOutcome::Delete => self.apply(Action::Recycle(paths), ctx),
                     MenuOutcome::AskClaude => self.apply(Action::AskClaude(paths), ctx),
@@ -723,6 +742,8 @@ impl App {
                     self.toast(format!("{e:#}"));
                 }
             }
+            Action::ShareLink(p) => self.copy_share_link(&p, ctx),
+            Action::SendTo { path, device } => self.send_to(&path, &device),
             Action::CopyPath(paths) => {
                 let text = paths.iter().map(|p| if cfg!(windows) { format!("\"{}\"", p.display()) } else { p.display().to_string() }).collect::<Vec<_>>().join("\n");
                 ctx.copy_text(text);
@@ -1580,7 +1601,7 @@ impl App {
         let th = self.theme;
         let mut copied = None;
         ui.horizontal(|ui| {
-            let t = self.tab_ref();
+            let t = &self.tabs[self.active];
             let n = t.visible.len();
             let sel = t.selected_entries();
             let mut parts = vec![format!("{n} item{}", if n == 1 { "" } else { "s" })];
@@ -1614,6 +1635,7 @@ impl App {
                     copied = Some(crate::agentcopy::copy(ui.ctx(), &c, w));
                 }
             }
+            sharing::share_status(ui, &th, &mut self.share, self.settings.share_on, &mut self.actions);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 App::update_status(th, ui, &ui.ctx().clone());
                 if let Some(dir) = t.loc.folder() {
@@ -1845,6 +1867,7 @@ impl eframe::App for App {
         }
         self.feedback.load();
         self.poll(ctx);
+        self.share_tick(ctx);
         self.players(frame);
         let th = self.theme;
 
@@ -1903,6 +1926,7 @@ impl eframe::App for App {
         self.tag_picker(ctx);
         self.dialogs(ctx);
         self.help_windows(ctx);
+        self.share_windows(ctx);
         let about = format!(
             "trees {} on {} {}; video previews {}",
             env!("CARGO_PKG_VERSION"),
@@ -1945,6 +1969,7 @@ impl eframe::App for App {
         self.settings.tabs = self.tabs.iter().filter_map(|t| t.loc.folder().map(Path::to_path_buf)).collect();
         self.settings.save();
         self.feedback.save();
+        crate::share::shutdown();
         // A ready update installs now (a helper waits for trees to exit).
         crate::update::on_exit(self.settings.auto_update);
         // Players' GL objects go with the context; drop mpv cleanly.

@@ -30,6 +30,12 @@ pub enum MenuOutcome {
     Analyze,
     /// trees' "Compression estimate" item.
     Compress,
+    /// trees' "Copy share link" item.
+    ShareLink,
+    /// trees' "Send to trees" submenu: the device at this index.
+    SendTo(usize),
+    /// "Send to trees" while sharing is off.
+    ShareOff,
     /// No native menu here; show trees' own.
     Unsupported,
 }
@@ -161,16 +167,24 @@ pub fn properties(hwnd: isize, paths: &[PathBuf]) -> Result<()> {
     }
 }
 
+/// What the right-click menu offers for home-network sharing (one file).
+#[derive(Default)]
+pub struct ShareItems {
+    pub on: bool,
+    /// Other trees found on the network, by name.
+    pub devices: Vec<String>,
+}
+
 /// The shell's right-click menu for these items (all in one folder) at the
 /// mouse. `extended` adds the Shift+right-click extras.
-pub fn context_menu(hwnd: isize, paths: &[PathBuf], extended: bool) -> MenuOutcome {
+pub fn context_menu(hwnd: isize, paths: &[PathBuf], extended: bool, share: &ShareItems) -> MenuOutcome {
     #[cfg(windows)]
     {
-        win::context_menu(hwnd, paths, None, extended)
+        win::context_menu(hwnd, paths, None, extended, share)
     }
     #[cfg(not(windows))]
     {
-        let _ = (hwnd, paths, extended);
+        let _ = (hwnd, paths, extended, share);
         MenuOutcome::Unsupported
     }
 }
@@ -179,7 +193,7 @@ pub fn context_menu(hwnd: isize, paths: &[PathBuf], extended: bool) -> MenuOutco
 pub fn background_menu(hwnd: isize, dir: &Path, extended: bool) -> MenuOutcome {
     #[cfg(windows)]
     {
-        win::context_menu(hwnd, &[], Some(dir), extended)
+        win::context_menu(hwnd, &[], Some(dir), extended, &ShareItems::default())
     }
     #[cfg(not(windows))]
     {
@@ -441,7 +455,7 @@ mod win {
         String::from_utf16_lossy(&buf[..n])
     }
 
-    pub fn context_menu(hwnd: isize, paths: &[PathBuf], background: Option<&Path>, extended: bool) -> MenuOutcome {
+    pub fn context_menu(hwnd: isize, paths: &[PathBuf], background: Option<&Path>, extended: bool, share: &super::ShareItems) -> MenuOutcome {
         let hwnd = hwnd_of(hwnd);
         let Ok((cm, _ids)) = menu_for(hwnd, paths, background) else { return MenuOutcome::Unsupported };
         unsafe {
@@ -462,11 +476,34 @@ mod win {
             const SUBTREE: u32 = 0x8004;
             const ANALYZE: u32 = 0x8005;
             const COMPRESS: u32 = 0x8006;
+            const SHARE_LINK: u32 = 0x8007;
+            const SHARE_OFF: u32 = 0x8008;
+            // "Send to trees" devices: SEND_TO + index.
+            const SEND_TO: u32 = 0x8100;
             if background.is_none() {
                 use windows::Win32::UI::WindowsAndMessaging::{InsertMenuW, MF_BYPOSITION, MF_SEPARATOR, MF_STRING};
                 // Inserted at the top one by one, so last first.
                 let one_folder = paths.len() == 1 && paths[0].is_dir();
+                let one_file = paths.len() == 1 && paths[0].is_file();
                 let _ = InsertMenuW(menu, 0, MF_BYPOSITION | MF_SEPARATOR, 0, PCWSTR::null());
+                if one_file {
+                    use windows::Win32::UI::WindowsAndMessaging::{AppendMenuW, MF_GRAYED, MF_POPUP};
+                    // "Send to trees ›": the other trees on the network.
+                    if let Ok(sub) = CreatePopupMenu() {
+                        if !share.on {
+                            let _ = AppendMenuW(sub, MF_STRING, SHARE_OFF as usize, windows::core::w!("Turn on sharing first (Tools menu)"));
+                        } else if share.devices.is_empty() {
+                            let _ = AppendMenuW(sub, MF_STRING | MF_GRAYED, 0, windows::core::w!("No other trees found yet"));
+                        }
+                        for (i, d) in share.devices.iter().enumerate().take(0xF0) {
+                            let w: Vec<u16> = d.encode_utf16().chain(std::iter::once(0)).collect();
+                            let _ = AppendMenuW(sub, MF_STRING, (SEND_TO + i as u32) as usize, PCWSTR(w.as_ptr()));
+                        }
+                        // The menu owns the submenu from here (destroyed with it).
+                        let _ = InsertMenuW(menu, 0, MF_BYPOSITION | MF_POPUP, sub.0 as usize, windows::core::w!("Send to trees"));
+                    }
+                    let _ = InsertMenuW(menu, 0, MF_BYPOSITION | MF_STRING, SHARE_LINK as usize, windows::core::w!("Copy share link"));
+                }
                 let _ = InsertMenuW(menu, 0, MF_BYPOSITION | MF_STRING, COMPRESS as usize, windows::core::w!("Compression estimate"));
                 if one_folder {
                     let _ = InsertMenuW(menu, 0, MF_BYPOSITION | MF_STRING, ANALYZE as usize, windows::core::w!("Analyze (what's using space)"));
@@ -499,6 +536,12 @@ mod win {
                 MenuOutcome::Analyze
             } else if cmd == COMPRESS {
                 MenuOutcome::Compress
+            } else if cmd == SHARE_LINK {
+                MenuOutcome::ShareLink
+            } else if cmd == SHARE_OFF {
+                MenuOutcome::ShareOff
+            } else if (SEND_TO..SEND_TO + 0xF0).contains(&cmd) {
+                MenuOutcome::SendTo((cmd - SEND_TO) as usize)
             } else if cmd >= FIRST {
                 let id = cmd - FIRST;
                 let verb = verb_of(&cm, id);

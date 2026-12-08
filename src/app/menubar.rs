@@ -311,6 +311,8 @@ impl App {
                     }
                 }
                 ui.separator();
+                self.share_menu_items(ui);
+                ui.separator();
                 if item(ui, has_sel, "Ask Claude about the selection", "") {
                     let p = self.tab_ref().selected_paths();
                     self.actions.push(Action::AskClaude(p));
