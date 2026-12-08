@@ -39,6 +39,8 @@ pub enum Icon {
     Play,
     Pause,
     Sort,
+    Tag,
+    Person,
 }
 
 fn line(p: &Painter, pts: &[Pos2], s: Stroke) {
@@ -212,6 +214,16 @@ pub fn paint(p: &Painter, r: Rect, icon: Icon, c: Color32) {
         Icon::Close => {
             line(p, &[at(0.28, 0.28), at(0.72, 0.72)], s);
             line(p, &[at(0.72, 0.28), at(0.28, 0.72)], s);
+        }
+        Icon::Tag => {
+            // A luggage tag: pointed left end, hole near the point.
+            let pts = [at(0.14, 0.5), at(0.36, 0.24), at(0.86, 0.24), at(0.86, 0.76), at(0.36, 0.76), at(0.14, 0.5)];
+            line(p, &pts, s);
+            p.circle_stroke(at(0.36, 0.5), w * 0.06, s);
+        }
+        Icon::Person => {
+            p.circle_stroke(at(0.5, 0.34), w * 0.15, s);
+            line(p, &[at(0.22, 0.84), at(0.26, 0.68), at(0.38, 0.58), at(0.62, 0.58), at(0.74, 0.68), at(0.78, 0.84)], s);
         }
         Icon::Star => {
             let pts: Vec<Pos2> = (0..10).map(|i| {

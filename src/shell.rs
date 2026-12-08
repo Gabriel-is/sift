@@ -22,6 +22,8 @@ pub enum MenuOutcome {
     Cancelled,
     /// sift's own item at the top of the menu.
     AskClaude,
+    /// sift's "Tags…" item: open the tag picker.
+    Tags,
     /// No native menu here; show sift's own.
     Unsupported,
 }
@@ -449,9 +451,11 @@ mod win {
             }
             // sift's own items go first, above the shell's.
             const ASK_CLAUDE: u32 = 0x8001;
+            const TAGS: u32 = 0x8002;
             if background.is_none() {
                 use windows::Win32::UI::WindowsAndMessaging::{InsertMenuW, MF_BYPOSITION, MF_SEPARATOR, MF_STRING};
                 let _ = InsertMenuW(menu, 0, MF_BYPOSITION | MF_SEPARATOR, 0, PCWSTR::null());
+                let _ = InsertMenuW(menu, 0, MF_BYPOSITION | MF_STRING, TAGS as usize, windows::core::w!("Tags…"));
                 let _ = InsertMenuW(menu, 0, MF_BYPOSITION | MF_STRING, ASK_CLAUDE as usize, windows::core::w!("Ask Claude about this"));
             }
             ACTIVE.with(|a| *a.borrow_mut() = Some((cm.cast::<IContextMenu3>().ok(), cm.cast::<IContextMenu2>().ok())));
@@ -466,6 +470,8 @@ mod win {
             ACTIVE.with(|a| *a.borrow_mut() = None);
             let out = if cmd == ASK_CLAUDE {
                 MenuOutcome::AskClaude
+            } else if cmd == TAGS {
+                MenuOutcome::Tags
             } else if cmd >= FIRST {
                 let id = cmd - FIRST;
                 let verb = verb_of(&cm, id);

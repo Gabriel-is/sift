@@ -883,6 +883,7 @@ impl App {
         }
         ui.add_space(10.0);
         ui.label(RichText::new(&e.name).size(15.5).strong().color(th.text));
+        self.label_chips(ui, &th, e);
         ui.add_space(4.0);
         let mut rows = entry_rows(e);
         if e.is_dir {
@@ -1040,6 +1041,7 @@ impl App {
                     let first = paths[0].clone();
                     item(ui, "Open", "Enter", Some(Action::Open(first.clone())));
                     item(ui, "Ask Claude about this", "", Some(Action::AskClaude(paths.clone())));
+                    item(ui, "Tags…", "", Some(Action::TagPicker { paths: paths.clone(), pos: None }));
                     if first.is_dir() {
                         item(ui, "Open in new tab", "", Some(Action::OpenNewTab(first.clone())));
                         item(ui, "Open terminal here", "", Some(Action::Terminal(first.clone())));

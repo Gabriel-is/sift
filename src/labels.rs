@@ -129,6 +129,17 @@ pub fn norm_path(path: &Path) -> String {
 }
 
 /// Lowercase with common Latin diacritics stripped, for alias lookups.
+/// `path` as it is on disk (real letter case, no `\\?\`), or None if it's gone.
+/// The store keeps paths lowercased on Windows, which is ugly to show.
+pub fn real_path(path: &Path) -> Option<PathBuf> {
+    let c = std::fs::canonicalize(path).ok()?;
+    let s = c.to_string_lossy();
+    Some(match s.strip_prefix(r"\\?\UNC\") {
+        Some(rest) => PathBuf::from(format!(r"\\{rest}")),
+        None => s.strip_prefix(r"\\?\").map(PathBuf::from).unwrap_or_else(|| c.clone()),
+    })
+}
+
 pub fn fold(s: &str) -> String {
     s.trim()
         .to_lowercase()
@@ -343,6 +354,16 @@ impl Labels {
         Ok(())
     }
 
+    pub fn favorite_hashes(&self) -> Result<Vec<String>> {
+        let mut st = self.conn.prepare("SELECT h FROM favorites ORDER BY added DESC")?;
+        let rows = st.query_map([], |r| r.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn favorite_count(&self) -> Result<usize> {
+        Ok(self.conn.query_row("SELECT COUNT(*) FROM favorites", [], |r| r.get::<_, i64>(0))? as usize)
+    }
+
     // ---- people (read; naming happens in scrub) ----
 
     /// People whose name or any alias starts with `query` (folded). Empty query: everyone.
@@ -390,6 +411,60 @@ impl Labels {
         let mut st = self.conn.prepare("SELECT path FROM path_cache WHERE h=?1 ORDER BY seen DESC")?;
         let rows = st.query_map(params![h], |r| r.get(0))?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Every tag with how many files and folders carry it.
+    pub fn tag_counts(&self) -> Result<Vec<(Tag, usize)>> {
+        let mut st = self.conn.prepare(
+            "SELECT t.id, t.name, t.color,
+                    (SELECT COUNT(*) FROM file_tags f WHERE f.tag_id=t.id) + (SELECT COUNT(*) FROM path_tags p WHERE p.tag_id=t.id)
+             FROM tags t ORDER BY t.name COLLATE NOCASE",
+        )?;
+        let rows = st.query_map([], |r| Ok((Tag { id: r.get(0)?, name: r.get(1)?, color: r.get(2)? }, r.get::<_, i64>(3)? as usize)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Named people with how many files they appear in.
+    pub fn people_counts(&self) -> Result<Vec<(i64, String, usize)>> {
+        let mut st = self.conn.prepare(
+            "SELECT p.id, p.name, COUNT(DISTINCT f.h) FROM people p JOIN faces f ON f.person_id=p.id
+             GROUP BY p.id ORDER BY p.name COLLATE NOCASE",
+        )?;
+        let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get::<_, i64>(2)? as usize)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Names of the people in the file with hash `h`.
+    pub fn people_in(&self, h: &str) -> Result<Vec<String>> {
+        let mut st = self.conn.prepare(
+            "SELECT DISTINCT p.name FROM faces f JOIN people p ON p.id=f.person_id WHERE f.h=?1 ORDER BY p.name COLLATE NOCASE",
+        )?;
+        let rows = st.query_map(params![h], |r| r.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Folders tagged `tag_id` (stored lowercased on Windows).
+    pub fn paths_with_tag(&self, tag_id: i64) -> Result<Vec<String>> {
+        let mut st = self.conn.prepare("SELECT path FROM path_tags WHERE tag_id=?1")?;
+        let rows = st.query_map(params![tag_id], |r| r.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Files on disk now for these content hashes: every known path that still
+    /// exists, in its real letter case.
+    pub fn existing_files(&self, hashes: &[String]) -> Vec<PathBuf> {
+        let mut out = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for h in hashes {
+            for p in self.paths_for(h).unwrap_or_default() {
+                if let Some(real) = real_path(Path::new(&p)) {
+                    if seen.insert(real.clone()) {
+                        out.push(real);
+                    }
+                }
+            }
+        }
+        out
     }
 
     pub fn version(&self) -> Result<i64> {
@@ -542,4 +617,57 @@ mod tests {
     fn fold_strips_case_and_diacritics() {
         assert_eq!(fold("  Zoë Ångström "), "zoe angstrom");
     }
+
+    #[test]
+    fn counts_favourites_and_files_on_disk() {
+        let d = tmp("counts");
+        let l = Labels::open_at(&d.join("labels.db")).unwrap();
+        let a = d.join("Holiday Clip.mp4");
+        let b = d.join("b.mp4");
+        std::fs::write(&a, b"aaaa").unwrap();
+        std::fs::write(&b, b"bbbb").unwrap();
+        let (ha, hb) = (l.hash_for(&a).unwrap(), l.hash_for(&b).unwrap());
+        let beach = l.ensure_tag("Beach").unwrap();
+        let empty = l.ensure_tag("Empty").unwrap();
+        l.set_tag(&ha, beach, true).unwrap();
+        l.set_tag(&hb, beach, true).unwrap();
+        l.set_path_tag(&d, beach, true).unwrap();
+        let counts = l.tag_counts().unwrap();
+        assert_eq!(counts.iter().find(|(t, _)| t.id == beach).unwrap().1, 3);
+        assert_eq!(counts.iter().find(|(t, _)| t.id == empty).unwrap().1, 0);
+
+        l.set_favorite(&ha, true).unwrap();
+        assert_eq!(l.favorite_count().unwrap(), 1);
+        // Files come back in their real letter case, and gone files drop out.
+        let files = l.existing_files(&l.favorite_hashes().unwrap());
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].file_name().unwrap(), "Holiday Clip.mp4");
+        std::fs::remove_file(&b).unwrap();
+        assert!(l.existing_files(&[hb]).is_empty());
+        assert_eq!(l.paths_with_tag(beach).unwrap().len(), 1);
+        assert!(l.people_counts().unwrap().is_empty());
+    }
+
+
+    /// Fills a store for a look at the UI by hand:
+    /// `SIFT_SEED_DB=F:\x\labels.db SIFT_SEED_FILES=F:\some\folder cargo test seed_demo_store -- --ignored`
+    #[test]
+    #[ignore]
+    fn seed_demo_store() {
+        let db = PathBuf::from(std::env::var("SIFT_SEED_DB").unwrap());
+        let dir = PathBuf::from(std::env::var("SIFT_SEED_FILES").unwrap());
+        let l = Labels::open_at(&db).unwrap();
+        let tags: Vec<i64> = ["Beach", "Kyiv", "Work"].iter().map(|t| l.ensure_tag(t).unwrap()).collect();
+        let files: Vec<PathBuf> = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.path()).filter(|p| p.is_file()).take(6).collect();
+        for (i, f) in files.iter().enumerate() {
+            let h = l.hash_for(f).unwrap();
+            l.set_tag(&h, tags[i % 3], true).unwrap();
+            if i == 0 {
+                l.set_tag(&h, tags[1], true).unwrap();
+                l.set_favorite(&h, true).unwrap();
+            }
+        }
+        l.set_path_tag(&dir, tags[2], true).unwrap();
+    }
+
 }

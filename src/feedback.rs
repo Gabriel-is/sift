@@ -88,6 +88,12 @@ pub const CHECKLIST: &[(&str, &[(&str, &str)])] = &[
         ("cached", "Leave the space screen and come back (or restart sift): the last scan shows at once and updates behind it"),
         ("dupes", "Get space back → Likely duplicates: every copy is listed; \"Show all copies\" opens them side by side; Back returns here"),
     ]),
+    ("Tags (shared with scrub)", &[
+        ("tagpicker", "Right-click a file → Tags…: type a new tag and press Enter, or tick an existing one. Works on many files at once"),
+        ("tagchips", "Select a tagged file: its tags show as chips under its name in the preview pane; × removes one"),
+        ("tagsidebar", "Sidebar → Tags: click a tag to list every file with it, wherever it is. Drop files on a tag to tag them"),
+        ("tagscrub", "Tag a video in sift, then open scrub: the same tag is there (and the other way round)"),
+    ]),
     ("Claude", &[
         ("askclaude", "Right-click a file → Ask Claude about this: a Claude chat opens, already told what the file is"),
         ("mcp", "Tools → Connect sift to Claude (MCP), paste the command in a terminal: Claude Code can then search your files"),

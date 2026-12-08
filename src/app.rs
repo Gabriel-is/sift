@@ -21,6 +21,8 @@ use crate::theme::Theme;
 use crate::thumbs::Thumbs;
 
 mod menubar;
+mod tags;
+pub use tags::LabelQuery;
 
 pub enum Action {
     Open(PathBuf),
@@ -56,6 +58,12 @@ pub enum Action {
     AskClaude(Vec<PathBuf>),
     /// Open a tab listing these files (all copies of a duplicate...).
     ShowFiles { title: String, paths: Vec<PathBuf> },
+    /// A sidebar tag, person or Favourites: list their files.
+    ShowLabel(LabelQuery),
+    /// Open the tag picker for these (at `pos`, else the mouse).
+    TagPicker { paths: Vec<PathBuf>, pos: Option<egui::Pos2> },
+    TagFiles { paths: Vec<PathBuf>, tag: i64 },
+    Untag { paths: Vec<PathBuf>, tag: i64 },
     Toast(String),
 }
 
@@ -129,6 +137,8 @@ pub struct App {
     pub now: f64,
     pub grid_cols: usize,
     pub fallback: Option<(Vec<PathBuf>, egui::Pos2)>,
+    /// Tags, favourites and people shared with scrub (app/tags.rs).
+    pub labels: tags::LabelsUi,
     pub scroll: (f32, f32),
     pub feedback: crate::feedback::FeedbackUi,
     pub help: menubar::HelpWindows,
@@ -167,7 +177,14 @@ impl App {
 
         let mut tabs: Vec<Tab> = Vec::new();
         if let Some(p) = start {
-            tabs.push(Tab::new(Location::Folder(p)));
+            // A file: open its folder with the file selected.
+            if p.is_dir() {
+                tabs.push(Tab::new(Location::Folder(p)));
+            } else if let Some(dir) = p.parent() {
+                let mut t = Tab::new(Location::Folder(dir.to_path_buf()));
+                t.select_after_load = vec![p.clone()];
+                tabs.push(t);
+            }
         } else {
             for p in settings.tabs.iter().filter(|p| p.is_dir()) {
                 tabs.push(Tab::new(Location::Folder(p.clone())));
@@ -232,6 +249,7 @@ impl App {
             now: 0.0,
             grid_cols: 1,
             fallback: None,
+            labels: Default::default(),
             scroll: (0.0, 0.0),
             feedback: { let mut f = crate::feedback::FeedbackUi::default(); f.open = std::env::var_os("SIFT_OPEN_FEEDBACK").is_some(); f },
             help: Default::default(),
@@ -305,6 +323,7 @@ impl App {
 
     fn poll(&mut self, ctx: &egui::Context) {
         self.thumbs.poll(ctx);
+        self.labels.poll(self.now);
         self.poll_update(ctx);
         let (sort, hidden, now) = (self.settings.sort, self.settings.show_hidden, self.now);
         for t in &mut self.tabs {
@@ -517,6 +536,7 @@ impl App {
                     MenuOutcome::Rename => self.apply(Action::Rename(paths[0].clone()), ctx),
                     MenuOutcome::Delete => self.apply(Action::Recycle(paths), ctx),
                     MenuOutcome::AskClaude => self.apply(Action::AskClaude(paths), ctx),
+                    MenuOutcome::Tags => self.apply(Action::TagPicker { paths, pos: None }, ctx),
                     MenuOutcome::Done(_) | MenuOutcome::Cancelled => {}
                     MenuOutcome::Unsupported => self.fallback = Some((paths, ctx.pointer_latest_pos().unwrap_or_default())),
                 }
@@ -696,6 +716,42 @@ impl App {
                 t.start_library(kind, title, ctx, &roots);
                 self.tabs.push(t);
                 self.active = self.tabs.len() - 1;
+            }
+            Action::ShowLabel(q) => {
+                let title = match &q {
+                    LabelQuery::Tag(_, n) => format!("Tag: {n}"),
+                    LabelQuery::Person(_, n) => format!("Person: {n}"),
+                    LabelQuery::Favorites => "Favourites".to_string(),
+                };
+                // Already open in a tab: go there and refresh it.
+                let paths = self.labels.files_for(&q);
+                if paths.is_empty() {
+                    self.toast(format!("{title}: none of its files are on this PC right now."));
+                    return;
+                }
+                if let Some(i) = self.tabs.iter().position(|t| t.search.as_ref().is_some_and(|s| s.query == title)) {
+                    self.tabs.remove(i);
+                    if self.active >= self.tabs.len() && !self.tabs.is_empty() {
+                        self.active = self.tabs.len() - 1;
+                    }
+                }
+                self.apply(Action::ShowFiles { title, paths }, ctx);
+            }
+            Action::TagPicker { paths, pos } => {
+                let pos = pos.or_else(|| ctx.pointer_latest_pos()).unwrap_or(egui::pos2(300.0, 200.0));
+                if let Err(e) = self.labels.open_picker(&paths, pos) {
+                    self.toast(e);
+                }
+            }
+            Action::TagFiles { paths, tag } => {
+                if let Err(e) = self.labels.set_tag_on(&paths, tag, true) {
+                    self.toast(e);
+                }
+            }
+            Action::Untag { paths, tag } => {
+                if let Err(e) = self.labels.set_tag_on(&paths, tag, false) {
+                    self.toast(e);
+                }
             }
             Action::ShowFiles { title, paths } => {
                 let mut t = Tab::new(Location::Computer);
@@ -1260,6 +1316,7 @@ impl App {
                 self.save_soon();
             }
             self.groups_section(ui, &th);
+            self.labels_section(ui, &th);
             ui.add_space(8.0);
             section(ui, &th, "Libraries");
             let lib_now = self.tab_ref().search.as_ref().and_then(|s| s.library);
@@ -1772,6 +1829,7 @@ impl eframe::App for App {
         });
         self.info_card(ctx);
         self.fallback_menu(ctx);
+        self.tag_picker(ctx);
         self.dialogs(ctx);
         self.help_windows(ctx);
         let about = format!(
