@@ -305,6 +305,17 @@ fn disk_bytes(_ctx: &Ctx, md: &fs::Metadata) -> u64 {
     md.len()
 }
 
+/// `disk_bytes` without the hard-link bookkeeping, to check a remembered size.
+#[cfg(unix)]
+fn raw_bytes(md: &fs::Metadata) -> u64 {
+    use std::os::unix::fs::MetadataExt;
+    md.blocks() * 512
+}
+#[cfg(not(unix))]
+fn raw_bytes(md: &fs::Metadata) -> u64 {
+    md.len()
+}
+
 /// Mounts that aren't real files (Linux): skipped like a different drive.
 #[cfg(unix)]
 fn other_filesystem(ctx: &Ctx, md: &fs::Metadata) -> bool {
@@ -333,7 +344,7 @@ fn unchanged<'a>(ctx: &Ctx<'a>, path: &Path, info: &DirInfo, prev: Option<&Node>
     }
     for (name, size, mtime, _) in rec.big.iter().filter(|b| b.1 >= BIG) {
         let md = fs::metadata(path.join(name)).ok()?;
-        if md.len() != *size || secs(md.modified()) != Some(*mtime) {
+        if raw_bytes(&md) != *size || secs(md.modified()) != Some(*mtime) {
             return None;
         }
     }
