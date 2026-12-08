@@ -34,20 +34,39 @@ jobs:
           Copy-Item target/release/sift.exe dist/sift/
           Copy-Item docs/TESTING.md "dist/sift/READ ME FIRST.md"
           Move-Item dist/sift/LICENSE.LGPL dist/sift/libmpv-LICENSE.LGPL.txt
+      - name: Installer
+        shell: pwsh
+        run: |
+          choco install innosetup -y --no-progress
+          $v = (Select-String -Path Cargo.toml -Pattern '^version = "(.*)"').Matches[0].Groups[1].Value
+          $pkg = (Resolve-Path dist/sift).Path
+          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" /Q "/DAppVersion=$v" "/DPkgDir=$pkg" installer/sift.iss
+          if ($LASTEXITCODE -ne 0) { throw "ISCC failed" }
+          # The updater checks this before installing (src/update.rs).
+          $exe = "dist/sift-$v-windows-x64-setup.exe"
+          "$((Get-FileHash $exe -Algorithm SHA256).Hash.ToLower())  sift-$v-windows-x64-setup.exe" | Out-File -Encoding ascii -NoNewline "$exe.sha256"
       - uses: actions/upload-artifact@v4
         with:
           name: sift-windows-x64
           path: dist/sift
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sift-windows-x64-setup
+          path: dist/*-setup.exe*
       - name: Zip
         shell: pwsh
         run: |
           $v = (Select-String -Path Cargo.toml -Pattern '^version = "(.*)"').Matches[0].Groups[1].Value
           Rename-Item dist/sift "sift-$v-windows-x64"
           Compress-Archive "dist/sift-$v-windows-x64" "dist/sift-$v-windows-x64.zip"
-      # A release made on GitHub with a v* tag gets the zip attached here.
+      # A release made on GitHub with a v* tag gets the zip, the installer and
+      # its checksum attached here (the updater looks for the last two).
       - name: Attach to release
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
-          files: dist/*.zip
+          files: |
+            dist/*.zip
+            dist/*-setup.exe
+            dist/*-setup.exe.sha256
           prerelease: true
