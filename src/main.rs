@@ -27,6 +27,7 @@ mod preview;
 mod query;
 mod search;
 mod settings;
+mod share;
 mod shell;
 mod space;
 mod surface;

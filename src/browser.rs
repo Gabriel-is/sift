@@ -1102,6 +1102,9 @@ impl App {
         let Some((paths, pos)) = self.fallback.clone() else { return };
         let mut close = false;
         let dir = self.tab_ref().loc.folder().map(Path::to_path_buf);
+        let (share_on, devices) = (self.settings.share_on, crate::share::devices());
+        // The open "Send to" submenu (clicks there aren't "outside").
+        let mut sub_rect: Option<egui::Rect> = None;
         let area = egui::Area::new(egui::Id::new("fallback-menu")).order(egui::Order::Foreground).fixed_pos(pos).show(ctx, |ui| {
             egui::Frame::menu(&ctx.style()).show(ui, |ui| {
                 ui.set_min_width(200.0);
@@ -1135,6 +1138,21 @@ impl App {
                         item(ui, "Analyze (what's using space)", "", Some(Action::Analyze(first.clone())));
                     }
                     item(ui, "Compression estimate", "", Some(Action::Compress(paths.clone())));
+                    if paths.len() == 1 && !first.is_dir() {
+                        ui.separator();
+                        item(ui, "Copy share link", "", Some(Action::ShareLink(first.clone())));
+                        ui.menu_button("Send to", |ui| {
+                            if !share_on {
+                                ui.add_enabled(false, egui::Button::new("Turn on Tools → Share on home network"));
+                            } else if devices.is_empty() {
+                                ui.add_enabled(false, egui::Button::new("No other trees found yet"));
+                            }
+                            for d in &devices {
+                                item(ui, &d.name, "", Some(Action::SendTo { path: first.clone(), device: d.id.clone() }));
+                            }
+                            sub_rect = Some(ui.min_rect().expand(8.0));
+                        });
+                    }
                     if first.is_dir() {
                         ui.separator();
                         item(ui, "Open in new tab", "", Some(Action::OpenNewTab(first.clone())));
@@ -1157,7 +1175,7 @@ impl App {
                 }
             });
         });
-        let outside = ctx.input(|i| i.pointer.any_pressed()) && ctx.pointer_latest_pos().is_some_and(|p| !area.response.rect.contains(p));
+        let outside = ctx.input(|i| i.pointer.any_pressed()) && ctx.pointer_latest_pos().is_some_and(|p| !area.response.rect.contains(p) && !sub_rect.is_some_and(|r| r.contains(p)));
         if close || outside || ctx.input(|i| i.key_pressed(Key::Escape)) {
             self.fallback = None;
         }

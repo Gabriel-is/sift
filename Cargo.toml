@@ -24,6 +24,10 @@ rusqlite = { version = "0.37", features = ["bundled"] }  # toBe shared label sto
 xxhash-rust = { version = "0.8", features = ["xxh3"] }      # x3s1 content hash for labels.db
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 lz4_flex = { version = "0.11", default-features = false, features = ["std"] }  # compression estimates (small, pure Rust)
+tiny_http = "0.12"       # home-network sharing server (src/share/)
+mdns-sd = "0.13"         # finds other trees on the home network (_trees._tcp)
+qrcode = { version = "0.14", default-features = false }  # phone link as a QR code
+getrandom = "0.2"        # share tokens and the pairing key
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.62", features = [

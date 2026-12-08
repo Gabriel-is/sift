@@ -63,6 +63,14 @@ pub struct Settings {
     /// ones found so far (they show in View → Theme once found).
     pub egg: String,
     pub eggs_found: Vec<String>,
+    /// Tools → Share on home network (share/; off until turned on).
+    pub share_on: bool,
+    /// The home key every other trees and the phone need (made when sharing
+    /// is first turned on; the same key on each computer lets them send to
+    /// each other).
+    pub share_key: String,
+    /// This computer's name on the network; empty = the computer's name.
+    pub share_name: String,
 }
 
 /// Which way the tree map grows: left to right, top down, or whichever
@@ -167,6 +175,9 @@ impl Default for Settings {
             treemap_lines: Lines::Rounded,
             egg: String::new(),
             eggs_found: Vec::new(),
+            share_on: false,
+            share_key: String::new(),
+            share_name: String::new(),
         }
     }
 }
