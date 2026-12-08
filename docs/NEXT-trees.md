@@ -62,11 +62,23 @@ Folder size, item count, newest change anywhere inside, and a type strip. Sortab
 - Type-to-filter also reaches into subfolders.
 
 ## Rename sift → trees
-- Gabe likes "trees". Icon options A to F were drawn in chat; he hasn't picked one.
-- Before renaming:
-  - The updater only knows `sift-X.Y.Z-windows-x64-setup.exe`. One bridge release has to ship under both names, or installed copies stop updating.
-  - The repo, install folder, Start menu entry, the `sift --mcp` command and the shared-store app name all change.
-  - Check the name isn't taken.
+- Decided by Gabe: no bridge release. We're pre-release, and only Gabe (and maybe James, from the zip) has sift. Rename everything outright: the repo, exe, installer, install folder, Start menu entry, the `--mcp` command, the shared-store app name and the asset names. Gabe and James reinstall from the new installer.
+- Check that the name isn't taken.
+- Icon: 20 riffs on Gabe's wallpaper tree were drawn in chat (an umbrella silhouette, sunset glow, swirl sky, teal mountains). He picks 2 or 3, and they get hand-tuned. Simplified versions are hand-drawn for 16 and 32 px. The .ico holds several sizes.
+
+## Folder insights side panel
+- When nothing is selected, the right pane shows a live picture of the folder you're in, in a calm, Apple-style layout that's quick to read. It grows out of today's folder preview.
+- Cards, top to bottom:
+  - Size, files and folders
+  - A type ring or strip, by count or by size
+  - An activity graph
+  - The biggest items, each clickable
+  - Live recent changes, fed by the folder watcher, for example "3 added, 2 min ago"
+  - What's reclaimable here, and the compression estimate
+  - Tags and people in this folder
+  - Quick actions: Tree map, Open whole subtree, Ask Claude
+- Each analysis card has two copy buttons, one readable and one structured for agents.
+- It comes from the same data as the faces (the scan index plus lazy counts), so it's cheap to keep live.
 
 ## Constraints (every part)
 - Light: a small download, a small cache on disk, and low CPU.
