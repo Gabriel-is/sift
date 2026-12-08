@@ -289,10 +289,17 @@ impl App {
             est_window: None,
         };
         // For captures and screenshots: open a view of the start folder
-        // (TREES_OPEN_VIEW=treemap, subtree, compress or search:<text>).
+        // (TREES_OPEN_VIEW=treemap, treemap-list, subtree, compress or search:<text>).
         if let (Some(v), Some(dir)) = (std::env::var("TREES_OPEN_VIEW").ok(), app.current_dir()) {
             match v.as_str() {
                 "treemap" => app.actions.push(Action::TreeMap(dir)),
+                // The same with the root's "+K more" open as a list.
+                "treemap-list" => {
+                    app.tm.root = Some(dir.clone());
+                    app.tm.need_fit = true;
+                    app.tm.listed.insert(Vec::new());
+                    app.actions.push(Action::TreeMap(dir));
+                }
                 "subtree" => app.actions.push(Action::Subtree(dir)),
                 "compress" => app.actions.push(Action::Compress(vec![dir])),
                 _ => {

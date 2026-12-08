@@ -33,7 +33,7 @@ use crate::treemap::{self as tmap, MixCache, KINDS};
 /// The most cards laid out, and the smallest scale a fit uses (below it
 /// text would be too small; pan instead).
 const MAX_CARDS: usize = 2500;
-const MIN_FIT: f32 = 0.85;
+const MIN_FIT: f32 = 1.0;
 
 #[derive(Default)]
 pub struct TreeMapUi {
@@ -61,6 +61,8 @@ pub struct TreeMapUi {
     /// (a resize re-lays out once it stops, not every frame).
     pub settled: Option<egui::Vec2>,
     pub pending: Option<(egui::Vec2, f64)>,
+    /// Panned or zoomed by hand since the last fit (a resize then keeps the view).
+    pub moved: bool,
     /// The view: offset in points and scale.
     pub pan: egui::Vec2,
     pub scale: f32,
@@ -312,6 +314,7 @@ impl App {
                 if now - t > 0.25 {
                     self.tm.settled = Some(view);
                     self.tm.pending = None;
+                    self.tm.need_fit |= !self.tm.moved;
                 } else {
                     ctx.request_repaint_after(std::time::Duration::from_millis(120));
                 }
@@ -366,6 +369,7 @@ impl App {
         if self.tm.need_fit && !flow.cards.is_empty() {
             self.tm.need_fit = false;
             (self.tm.pan, self.tm.scale) = tmap::start_view(&flow, view, MIN_FIT);
+            self.tm.moved = false;
         }
         let root_v = tmap::value(zoom_node, by_count);
         let lines = self.settings.treemap_lines;
@@ -385,6 +389,7 @@ impl App {
                 self.tm.panning = resp.dragged();
                 if resp.dragged() {
                     self.tm.pan += resp.drag_delta();
+                    self.tm.moved = true;
                 }
                 let (zoom_d, wheel) = if resp.hovered() { ctx.input(|i| (i.zoom_delta(), i.smooth_scroll_delta)) } else { (1.0, egui::Vec2::ZERO) };
                 if zoom_d != 1.0 {
@@ -394,6 +399,7 @@ impl App {
                         let local = at - mr.min - vec2(4.0, 4.0);
                         self.tm.pan = local - (local - self.tm.pan) * (new / old);
                         self.tm.scale = new;
+                        self.tm.moved = true;
                     }
                 }
                 let scale = self.tm.scale.max(0.05);
@@ -678,7 +684,10 @@ impl App {
                             let e = self.tm.list_scroll.entry(key).or_insert(0.0);
                             *e = (*e - wheel.y / scale).clamp(0.0, max);
                         }
-                        None => self.tm.pan += wheel,
+                        None => {
+                            self.tm.pan += wheel;
+                            self.tm.moved = true;
+                        }
                     }
                     ctx.request_repaint();
                 }
