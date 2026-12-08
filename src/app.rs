@@ -306,7 +306,7 @@ impl App {
             share: Default::default(),
         };
         // For captures and screenshots: open a view of the start folder
-        // (TREES_OPEN_VIEW=treemap, treemap-list, subtree, compress or search:<text>).
+        // (TREES_OPEN_VIEW=treemap, treemap-list, subtree, compress, shared-links, phone or search:<text>).
         if let (Some(v), Some(dir)) = (std::env::var("TREES_OPEN_VIEW").ok(), app.current_dir()) {
             match v.as_str() {
                 "treemap" => app.actions.push(Action::TreeMap(dir)),
@@ -319,6 +319,8 @@ impl App {
                 }
                 "subtree" => app.actions.push(Action::Subtree(dir)),
                 "compress" => app.actions.push(Action::Compress(vec![dir])),
+                "shared-links" => app.share.links_open = true,
+                "phone" => app.share.phone_open = true,
                 _ => {
                     if let Some(q) = v.strip_prefix("search:") {
                         app.tab().filter = q.to_string();
