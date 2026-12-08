@@ -231,10 +231,23 @@ impl App {
                 ui.separator();
                 ui.menu_button("Theme", |ui| {
                     egui::ScrollArea::vertical().max_height(ctx.screen_rect().height() - 120.0).show(ui, |ui| {
+                        let egg = crate::eggs::active();
                         for t in Theme::all() {
-                            if ui.selectable_label(t.name == th.name, t.name).clicked() {
+                            if ui.selectable_label(egg.is_none() && t.name == th.name, t.name).clicked() {
                                 self.set_theme(t, ctx);
                                 ui.close_menu();
+                            }
+                        }
+                        // Easter egg themes, once their secret has been typed into search.
+                        let found: Vec<crate::eggs::Egg> = self.settings.eggs_found.iter().filter_map(|id| crate::eggs::Egg::from_id(id)).collect();
+                        if !found.is_empty() {
+                            ui.separator();
+                            ui.label(RichText::new("Found").color(th.text_faint).small());
+                            for e in found {
+                                if ui.selectable_label(egg == Some(e), e.label()).clicked() {
+                                    self.wear_egg(if egg == Some(e) { None } else { Some(e) }, ctx);
+                                    ui.close_menu();
+                                }
                             }
                         }
                     });
@@ -351,6 +364,9 @@ impl App {
     }
 
     pub(super) fn set_theme(&mut self, t: Theme, ctx: &egui::Context) {
+        // Picking a normal theme takes an Easter egg theme off.
+        crate::eggs::set_active(None);
+        self.settings.egg.clear();
         self.settings.theme = t.name.to_string();
         self.settings.dark = t.dark;
         self.theme = t;

@@ -59,6 +59,10 @@ pub struct Settings {
     pub treemap_orient: Orient,
     /// Tree map line style.
     pub treemap_lines: Lines,
+    /// The Easter egg theme being worn (eggs.rs id; empty = none), and the
+    /// ones found so far (they show in View → Theme once found).
+    pub egg: String,
+    pub eggs_found: Vec<String>,
 }
 
 /// Which way the tree map grows: left to right, top down, or whichever
@@ -161,6 +165,8 @@ impl Default for Settings {
             insights_by_size: true,
             treemap_orient: Orient::Auto,
             treemap_lines: Lines::Rounded,
+            egg: String::new(),
+            eggs_found: Vec::new(),
         }
     }
 }

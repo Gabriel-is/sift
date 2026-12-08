@@ -11,6 +11,7 @@ use std::time::SystemTime;
 use eframe::egui::{self, pos2, vec2, Align2, CornerRadius, FontId, Rect, RichText, Sense};
 
 use super::*;
+use crate::agentcopy::{self, AgentCopy};
 use crate::faces::{self, Face, FaceCtx, Reach};
 use crate::folderinfo::{self, ScanFacts, Summary};
 use crate::settings::ExtraCol;
@@ -417,7 +418,7 @@ impl App {
         ui.add_space(10.0);
 
         // Size, files and folders.
-        let overview = (s.to_text(&dir), serde_json::to_string_pretty(&s.to_json(&dir)).unwrap_or_default());
+        let overview = agentcopy::folder_summary(&dir, &s);
         self.insight_card(ui, "Size", Some(overview), |_, ui| {
             ui.label(RichText::new(s.size_label()).size(24.0).color(th.text));
             ui.label(RichText::new(format!("{}  ·  {} folders  ·  {} items here", s.files_label(), folderinfo::group(s.dirs), folderinfo::group(s.items()))).color(th.text_weak).small());
@@ -438,10 +439,9 @@ impl App {
             let by_size = self.settings.insights_by_size;
             let tops = if by_size { s.top_by_size(6) } else { s.top_by_count(6) };
             let total: u64 = s.types.iter().map(|t| if by_size { t.bytes } else { t.files }).sum::<u64>().max(1);
-            let text: String = tops.iter().map(|t| format!("{}: {} files, {}\n", folderinfo::kind_label(t.kind), t.files, entries::human_size(t.bytes))).collect();
-            let json = serde_json::to_string_pretty(&serde_json::json!({"path": dir.display().to_string(), "types": tops.iter().map(|t| serde_json::json!({"type": folderinfo::kind_label(t.kind), "files": t.files, "bytes": t.bytes})).collect::<Vec<_>>()})).unwrap_or_default();
+            let copy = agentcopy::folder_types(&dir, &s, by_size);
             let mut flip = false;
-            self.insight_card(ui, "What's in it", Some((text, json)), |_, ui| {
+            self.insight_card(ui, "What's in it", Some(copy), |_, ui| {
                 ui.horizontal(|ui| {
                     if ui.selectable_label(by_size, "By size").clicked() && !by_size {
                         flip = true;
@@ -488,9 +488,8 @@ impl App {
 
         // Activity.
         let year: u32 = s.activity.iter().sum();
-        let act_text = format!("Files changed per month, last 12 months (oldest first): {:?}\n", s.activity);
-        let act_json = serde_json::json!({"path": dir.display().to_string(), "activity_last_12_months": s.activity.to_vec(), "newest_unix": s.newest}).to_string();
-        self.insight_card(ui, "Activity", Some((act_text, act_json)), |_, ui| {
+        let act = agentcopy::folder_activity(&dir, &s);
+        self.insight_card(ui, "Activity", Some(act), |_, ui| {
             let when = if s.newest > 0 { format!("Last change {}", folderinfo::ago(s.newest, folderinfo::now_secs())) } else { "No changes seen".into() };
             ui.label(RichText::new(when).color(th.text));
             let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 46.0), Sense::hover());
@@ -500,10 +499,9 @@ impl App {
 
         // Biggest items.
         if !s.biggest.is_empty() {
-            let text: String = s.biggest.iter().map(|(p, b, _)| format!("{}  {}\n", entries::human_size(*b), p.display())).collect();
-            let json = serde_json::to_string_pretty(&serde_json::json!({"path": dir.display().to_string(), "biggest": s.biggest.iter().map(|(p, b, d)| serde_json::json!({"path": p.display().to_string(), "bytes": b, "folder": d})).collect::<Vec<_>>()})).unwrap_or_default();
+            let copy = agentcopy::folder_biggest(&dir, &s);
             let max = s.biggest.first().map(|x| x.1).unwrap_or(1).max(1);
-            self.insight_card(ui, "Biggest here", Some((text, json)), |app, ui| {
+            self.insight_card(ui, "Biggest here", Some(copy), |app, ui| {
                 for (p, b, is_dir) in &s.biggest {
                     let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
                     let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 30.0), Sense::click());
@@ -557,8 +555,8 @@ impl App {
 
         // What could go, from the space scan.
         let reclaim = self.reclaim_here(&dir);
-        self.insight_card(ui, "Space you could get back", reclaim.as_ref().map(|(t, j, _)| (t.clone(), j.clone())), |app, ui| match &reclaim {
-            Some((_, _, lines)) if !lines.is_empty() => {
+        self.insight_card(ui, "Space you could get back", reclaim.as_ref().map(|(c, _)| c.clone()), |app, ui| match &reclaim {
+            Some((_, lines)) if !lines.is_empty() => {
                 for l in lines {
                     ui.label(RichText::new(l).color(th.text).small());
                 }
@@ -577,7 +575,7 @@ impl App {
         // Compression estimate (started by a click: it reads file contents).
         let key = vec![dir.clone()];
         let est = self.estimates.get(&key).and_then(|j| j.result());
-        let copy = est.as_ref().map(|e| (e.to_text(), serde_json::to_string_pretty(&e.to_json()).unwrap_or_default()));
+        let copy = est.as_ref().map(agentcopy::compression);
         self.insight_card(ui, "Compression estimate", copy, |app, ui| {
             app.estimate_body(ui, &key, false);
         });
@@ -610,8 +608,8 @@ impl App {
     }
 
     /// Build junk, caches and duplicates under `dir`, from a space scan
-    /// that covers it: (text, json, lines to show). None without a scan.
-    fn reclaim_here(&self, dir: &Path) -> Option<(String, String, Vec<String>)> {
+    /// that covers it: (the copies, lines to show). None without a scan.
+    fn reclaim_here(&self, dir: &Path) -> Option<(AgentCopy, Vec<String>)> {
         let r = self.space.result.iter().chain(self.space.cache.values()).find(|r| dir.starts_with(&r.root))?;
         let junk: Vec<_> = r.analysis.junk.iter().filter(|j| j.path.starts_with(dir)).collect();
         let jb: u64 = junk.iter().map(|j| j.bytes).sum();
@@ -624,36 +622,22 @@ impl App {
         if db > 0 {
             lines.push(format!("{} in likely duplicates ({} files)", entries::human_size(db), dupes.len()));
         }
-        let text = format!("{}\n{}\n", dir.display(), lines.join("\n"));
-        let json = serde_json::to_string_pretty(&serde_json::json!({
-            "path": dir.display().to_string(),
-            "junk_bytes": jb,
-            "junk": junk.iter().map(|j| serde_json::json!({"path": j.path.display().to_string(), "kind": j.kind, "bytes": j.bytes})).collect::<Vec<_>>(),
-            "duplicate_bytes": db,
-            "duplicates": dupes.iter().map(|d| serde_json::json!({"name": d.name, "size": d.size, "paths": d.paths})).collect::<Vec<_>>(),
-        }))
-        .unwrap_or_default();
-        Some((text, json, lines))
+        Some((agentcopy::reclaim(dir, &junk, &dupes, jb, db), lines))
     }
 
     /// A calm card: a title, two copy buttons (readable, and JSON for
     /// agents), and its contents.
-    fn insight_card(&mut self, ui: &mut egui::Ui, title: &str, copy: Option<(String, String)>, add: impl FnOnce(&mut App, &mut egui::Ui)) {
+    fn insight_card(&mut self, ui: &mut egui::Ui, title: &str, copy: Option<AgentCopy>, add: impl FnOnce(&mut App, &mut egui::Ui)) {
         let th = self.theme;
         egui::Frame::new().fill(th.card).corner_radius(12).inner_margin(12).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
                 ui.label(RichText::new(title).color(th.text_weak).small().strong());
-                if let Some((text, json)) = &copy {
+                if let Some(c) = &copy {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.spacing_mut().item_spacing.x = 2.0;
-                        if ui.add(egui::Button::new(RichText::new("JSON").small().color(th.text_faint)).frame(false)).on_hover_text("Copy as JSON, for an agent").clicked() {
-                            ui.ctx().copy_text(json.clone());
-                            self.toast("Copied as JSON");
-                        }
-                        if ui.add(egui::Button::new(RichText::new("Copy").small().color(th.text_faint)).frame(false)).on_hover_text("Copy as text").clicked() {
-                            ui.ctx().copy_text(text.clone());
-                            self.toast("Copied");
+                        if let Some(w) = agentcopy::buttons(ui, th.text_faint) {
+                            let msg = agentcopy::copy(ui.ctx(), c, w);
+                            self.toast(msg);
                         }
                     });
                 }
@@ -751,5 +735,6 @@ impl App {
 
 /// Small helper so `folder_face` callers can skip the face for links.
 pub fn shows_face(e: &Entry) -> bool {
-    e.is_dir && !e.is_link
+    // An Easter egg theme takes faces away: the joke is the plain folder.
+    e.is_dir && !e.is_link && crate::eggs::active().is_none()
 }

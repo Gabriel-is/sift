@@ -4,6 +4,7 @@
 //! type them (Tab or click takes one; arrows pick).
 
 use super::*;
+use crate::eggs;
 use crate::labels;
 use crate::query::{self, Query};
 use crate::search::{LabelSet, Matcher};
@@ -18,6 +19,8 @@ pub struct SearchUi {
     /// Where the suggestions showed last frame (kept open while the
     /// mouse is on them, so a click lands).
     pub popup: Option<egui::Rect>,
+    /// The Easter egg banner was closed (this session; the theme stays).
+    pub egg_note_hidden: bool,
 }
 
 const BOX_ID: &str = "search-box";
@@ -67,6 +70,15 @@ impl App {
 
     /// The box's text changed (typed, or a suggestion taken).
     fn search_changed(&mut self, ctx: &egui::Context) {
+        // A secret word puts on (or takes off) an Easter egg theme.
+        if let Some(m) = eggs::magic(&self.tab_ref().filter) {
+            self.tab().filter.clear();
+            self.search_due = None;
+            self.wear_egg(match m {
+                eggs::Magic::Wear(e) => Some(e),
+                eggs::Magic::Off => None,
+            }, ctx);
+        }
         let hidden = self.settings.show_hidden;
         let now = self.now;
         let tab = &mut self.tabs[self.active];
@@ -187,6 +199,10 @@ impl App {
             self.start_typed_search(ctx);
         }
         if resp.has_focus() && ui.input(|i| i.key_pressed(Key::Escape)) {
+            // Esc in an empty box leaves an Easter egg theme.
+            if self.tab_ref().filter.is_empty() && eggs::active().is_some() {
+                self.wear_egg(None, ctx);
+            }
             let hidden = self.settings.show_hidden;
             let tab = &mut self.tabs[self.active];
             tab.filter.clear();
@@ -282,6 +298,56 @@ impl App {
                 st.store(ctx, id);
             }
             ctx.memory_mut(|m| m.request_focus(id));
+        }
+    }
+
+    /// Put on an Easter egg theme (None: back to the normal theme). The
+    /// egg and the ones found are remembered in settings.
+    pub fn wear_egg(&mut self, egg: Option<eggs::Egg>, ctx: &egui::Context) {
+        let was = eggs::active();
+        eggs::set_active(egg);
+        self.sui.egg_note_hidden = false;
+        match egg {
+            Some(e) => {
+                self.theme = e.theme();
+                e.apply(ctx);
+                self.settings.egg = e.id().to_string();
+                if !self.settings.eggs_found.iter().any(|f| f == e.id()) {
+                    self.settings.eggs_found.push(e.id().to_string());
+                }
+                self.toast(e.toast());
+            }
+            None => {
+                self.theme = Theme::named(&self.settings.theme, self.settings.dark);
+                self.theme.apply(ctx);
+                self.settings.egg.clear();
+                if was.is_some() {
+                    self.toast("Back to the future: folders with faces again.");
+                }
+            }
+        }
+        self.save_soon();
+    }
+
+    /// The note across the top while an egg is worn: what this folder's
+    /// icon is hiding, and the way back.
+    pub(super) fn egg_banner(&mut self, ctx: &egui::Context) {
+        let Some(egg) = eggs::active() else { return };
+        if self.sui.egg_note_hidden {
+            return;
+        }
+        let th = self.theme;
+        let name = self.tab_ref().loc.title();
+        let size = self.current_summary().map(|(_, s)| s.size_label());
+        let line = egg.banner(&name, size.as_deref());
+        let mut out = (false, false);
+        egui::TopBottomPanel::top("egg-note").frame(egui::Frame::new().fill(th.card).inner_margin(egui::Margin::symmetric(10, 4)).stroke(egui::Stroke::new(1.0_f32, th.line))).show(ctx, |ui| {
+            out = eggs::banner(ui, egg, &th, &line);
+        });
+        if out.0 {
+            self.wear_egg(None, ctx);
+        } else if out.1 {
+            self.sui.egg_note_hidden = true;
         }
     }
 

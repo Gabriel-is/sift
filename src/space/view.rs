@@ -13,6 +13,7 @@ use super::categories::CATEGORIES;
 use super::history::{self, DriveSample, Snapshot};
 use super::scan::{self, Node, ScanJob, ScanResult};
 use super::tips::{self, Tip};
+use crate::agentcopy;
 use crate::app::{truncate, Action, App, Confirm};
 use crate::entries::{self, human_size};
 use crate::icons;
@@ -77,6 +78,24 @@ pub fn load_scan(root: &Path) -> Option<ScanResult> {
     let bytes = std::fs::read(cache_file(root)).ok()?;
     let (v, r): (u32, ScanResult) = bincode::deserialize(&bytes).ok()?;
     (v == CACHE_VERSION && r.root == root).then_some(r)
+}
+
+/// The nearest saved scan of `p` or a folder above it whose tree holds
+/// `p` (as a readable folder), and the names from its root down to `p`.
+/// Only reads a scan file that exists.
+pub fn load_scan_covering(p: &Path) -> Option<(ScanResult, Vec<String>)> {
+    for a in p.ancestors() {
+        if !cache_file(a).is_file() {
+            continue;
+        }
+        let Some(r) = load_scan(a) else { continue };
+        let Ok(rel) = p.strip_prefix(&r.root) else { continue };
+        let names: Vec<String> = rel.components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect();
+        if r.tree.at(&names).is_some_and(|n| n.is_dir && !n.denied) {
+            return Some((r, names));
+        }
+    }
+    None
 }
 
 impl SpaceState {
@@ -332,6 +351,7 @@ Shift+click reads everything again.");
     fn summary_strip(&mut self, ui: &mut egui::Ui) {
         let th = self.theme;
         let r = self.space.result.as_ref().unwrap();
+        let mut copied = None;
         egui::Frame::new().fill(th.card).corner_radius(12).inner_margin(egui::Margin::symmetric(16, 12)).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
@@ -344,6 +364,9 @@ Shift+click reads everything again.");
                     stat(ui, &th, "Cleared here", &human_size(self.space.freed));
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if let Some(w) = agentcopy::buttons(ui, th.text_faint) {
+                        copied = Some(agentcopy::copy(ui.ctx(), &agentcopy::space_summary(r), w));
+                    }
                     let how = if r.reused > 0 {
                         format!("updated {} in {:.1} s: {} of {} folders changed", ago(r.started), r.seconds, r.read, r.read + r.reused)
                     } else {
@@ -387,6 +410,9 @@ Shift+click reads everything again.");
                 }
             }
         });
+        if let Some(msg) = copied {
+            self.toast(msg);
+        }
     }
 
     // ------------------------------------------------------------ map
@@ -567,7 +593,19 @@ Shift+click reads everything again.");
         let tips = self.space.tips.clone();
         let mut recycle: Vec<PathBuf> = Vec::new();
         let mut reveal: Option<PathBuf> = None;
+        let root = self.space.result.as_ref().map(|r| r.root.clone()).unwrap_or_default();
+        let mut copied = None;
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Ideas, biggest first").color(th.text_weak).small().strong());
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if let Some(w) = agentcopy::buttons(ui, th.text_faint) {
+                        let live: Vec<Tip> = tips.iter().map(|t| Tip { items: t.items.iter().filter(|i| !self.space.gone.contains(&i.0)).cloned().collect(), ..t.clone() }).collect();
+                        copied = Some(agentcopy::copy(ui.ctx(), &agentcopy::cleanup_tips(&root, &live), w));
+                    }
+                });
+            });
+            ui.add_space(4.0);
             if tips.is_empty() {
                 ui.label(RichText::new("Nothing obvious to clear out here. Check the map and the largest files for big things you no longer need.").color(th.text_weak));
             }
@@ -680,6 +718,9 @@ Shift+click reads everything again.");
                 ui.add_space(10.0);
             }
         });
+        if let Some(msg) = copied {
+            self.toast(msg);
+        }
         if let Some(p) = reveal {
             self.actions.push(Action::Reveal(p));
         }

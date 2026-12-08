@@ -7,10 +7,12 @@
 // that are planned but not wired up yet.
 #![allow(dead_code)]
 
+mod agentcopy;
 mod app;
 mod browser;
 mod claude;
 mod compress;
+mod eggs;
 mod entries;
 mod faces;
 mod feedback;

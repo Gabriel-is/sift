@@ -23,6 +23,7 @@ use std::collections::{HashMap, HashSet};
 use eframe::egui::{self, pos2, vec2, Align2, Color32, CornerRadius, FontId, Pos2, Rect, RichText, Sense, Stroke};
 
 use super::*;
+use crate::agentcopy;
 use crate::compress;
 use crate::folderinfo;
 use crate::space::scan::{self, ScanJob, ScanResult};
@@ -890,36 +891,24 @@ impl App {
         let mut ev = None;
         let real = i.real;
         let full = i.full.as_path();
+        ui.label(RichText::new(truncate(&i.name, 30)).size(16.0).strong().color(th.text));
         // Copy: the block and its biggest children.
-        let text = {
-            let mut s = format!("{}\n{} in {} files\n", full.display(), crate::entries::human_size(i.size), folderinfo::group(i.files));
-            for k in &i.kids {
-                s.push_str(&format!("  {:>10}  {}\n", crate::entries::human_size(k.1), k.0));
-            }
-            s
-        };
-        let json = serde_json::to_string_pretty(&serde_json::json!({
-            "path": full.display().to_string(),
-            "bytes": i.size,
-            "files": i.files,
-            "folder": i.is_dir,
-            "newest_unix": i.newest,
-            "children": i.kids.iter().map(|k| serde_json::json!({"name": k.0, "bytes": k.1, "files": k.2, "folder": k.3, "smaller_files_lumped": k.4})).collect::<Vec<_>>(),
-        }))
-        .unwrap_or_default();
         ui.horizontal(|ui| {
-            ui.label(RichText::new(truncate(&i.name, 30)).size(16.0).strong().color(th.text));
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.spacing_mut().item_spacing.x = 2.0;
-                if ui.add(egui::Button::new(RichText::new("JSON").small().color(th.text_faint)).frame(false)).on_hover_text("Copy as JSON, for an agent").clicked() {
-                    ui.ctx().copy_text(json.clone());
-                    self.toast("Copied as JSON");
-                }
-                if ui.add(egui::Button::new(RichText::new("Copy").small().color(th.text_faint)).frame(false)).on_hover_text("Copy as text").clicked() {
-                    ui.ctx().copy_text(text.clone());
-                    self.toast("Copied");
-                }
-            });
+            if let Some(w) = agentcopy::buttons(ui, th.text_faint) {
+                let c = agentcopy::tree_block(&agentcopy::Block {
+                    path: full,
+                    size: i.size,
+                    files: i.files,
+                    is_dir: i.is_dir,
+                    newest: i.newest,
+                    share: i.share,
+                    kids: &i.kids,
+                    reclaim: i.junk_reason.as_deref(),
+                    dupe: i.dupe,
+                });
+                let msg = agentcopy::copy(ui.ctx(), &c, w);
+                self.toast(msg);
+            }
         });
         ui.label(RichText::new(truncate(&full.display().to_string(), 60)).color(th.text_faint).small()).on_hover_text(full.display().to_string());
         ui.add_space(6.0);
@@ -1070,13 +1059,11 @@ impl App {
         }
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
-            if copies && ui.add(egui::Button::new(RichText::new("Copy").small().color(th.text_faint)).frame(false)).on_hover_text("Copy as text").clicked() {
-                ui.ctx().copy_text(e.to_text());
-                self.toast("Copied");
-            }
-            if copies && ui.add(egui::Button::new(RichText::new("JSON").small().color(th.text_faint)).frame(false)).on_hover_text("Copy as JSON, for an agent").clicked() {
-                ui.ctx().copy_text(serde_json::to_string_pretty(&e.to_json()).unwrap_or_default());
-                self.toast("Copied as JSON");
+            if copies {
+                if let Some(w) = agentcopy::buttons(ui, th.text_faint) {
+                    let msg = agentcopy::copy(ui.ctx(), &agentcopy::compression(&e), w);
+                    self.toast(msg);
+                }
             }
             if ui.add(egui::Button::new(RichText::new("Again").small().color(th.text_faint)).frame(false)).on_hover_text("Estimate again").clicked() {
                 self.estimates.remove(paths);

@@ -256,6 +256,10 @@ pub fn paint(p: &Painter, r: Rect, icon: Icon, c: Color32) {
 
 /// A filled folder: a back panel with a tab, and a lighter front panel.
 pub fn folder(p: &Painter, r: Rect, c: Color32) {
+    // An Easter egg theme: every folder becomes that era's folder.
+    if let Some(e) = crate::eggs::active() {
+        return e.folder(p, r);
+    }
     let w = r.width();
     let h = w * 0.78;
     let top = r.center().y - h / 2.0;

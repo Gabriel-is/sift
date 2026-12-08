@@ -172,9 +172,18 @@ pub struct App {
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>, start: Option<PathBuf>) -> App {
         let settings = Settings::load();
-        let theme = Theme::named(&settings.theme, settings.dark);
+        let mut theme = Theme::named(&settings.theme, settings.dark);
         crate::theme::install_fonts(&cc.egui_ctx);
-        theme.apply(&cc.egui_ctx);
+        // An Easter egg theme worn last time (TREES_OPEN_VIEW=egg:<id> for captures).
+        let egg = std::env::var("TREES_OPEN_VIEW").ok().and_then(|v| v.strip_prefix("egg:").and_then(crate::eggs::Egg::from_id)).or_else(|| crate::eggs::Egg::from_id(&settings.egg));
+        crate::eggs::set_active(egg);
+        match egg {
+            Some(e) => {
+                theme = e.theme();
+                e.apply(&cc.egui_ctx);
+            }
+            None => theme.apply(&cc.egui_ctx),
+        }
         egui_extras_install(&cc.egui_ctx);
         let repaint = Box::new(cc.egui_ctx.clone());
         let rp = &*repaint as *const egui::Context as *mut std::ffi::c_void;
@@ -1569,6 +1578,7 @@ impl App {
 
     fn status_bar(&mut self, ui: &mut egui::Ui) {
         let th = self.theme;
+        let mut copied = None;
         ui.horizontal(|ui| {
             let t = self.tab_ref();
             let n = t.visible.len();
@@ -1594,6 +1604,16 @@ impl App {
                 });
             }
             ui.label(RichText::new(parts.join("     ")).color(th.text_weak).small());
+            // A search's results, both ways (not for a plain listing).
+            if let Some(s) = t.search.as_ref().filter(|s| !s.listing && s.library.is_none()) {
+                if let Some(w) = crate::agentcopy::buttons(ui, th.text_faint) {
+                    let shown: Vec<&Entry> = t.visible.iter().filter_map(|&i| t.entries.get(i)).collect();
+                    let done = s.done.load(std::sync::atomic::Ordering::Relaxed);
+                    let scope = if self.sui.everywhere { None } else { s.origin.as_deref().or(t.loc.folder()) };
+                    let c = crate::agentcopy::search_results(&s.query, scope, &shown, shown.len(), done);
+                    copied = Some(crate::agentcopy::copy(ui.ctx(), &c, w));
+                }
+            }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 App::update_status(th, ui, &ui.ctx().clone());
                 if let Some(dir) = t.loc.folder() {
@@ -1613,6 +1633,9 @@ impl App {
                 }
             });
         });
+        if let Some(msg) = copied {
+            self.toast(msg);
+        }
     }
 
     fn dialogs(&mut self, ctx: &egui::Context) {
@@ -1834,6 +1857,7 @@ impl eframe::App for App {
         egui::TopBottomPanel::top("toolbar").frame(egui::Frame::new().fill(th.bg).inner_margin(egui::Margin::symmetric(8, 7))).show(ctx, |ui| {
             self.toolbar(ui, ctx);
         });
+        self.egg_banner(ctx);
         egui::TopBottomPanel::bottom("status").frame(egui::Frame::new().fill(th.bg).inner_margin(egui::Margin::symmetric(12, 4)).stroke(Stroke::new(1.0_f32, th.line))).show(ctx, |ui| {
             self.status_bar(ui);
         });
