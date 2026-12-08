@@ -92,6 +92,9 @@ pub struct Tab {
     /// Rubber-band selection start (screen position).
     pub band: Option<egui::Pos2>,
     pub type_ahead: (String, f64),
+    /// Back-stack depth at which Back returns to the space screens (set when
+    /// a space screen sent you to a file).
+    pub space_return: Option<usize>,
 }
 
 impl Tab {
@@ -119,6 +122,7 @@ impl Tab {
             dirty_since: None,
             band: None,
             type_ahead: (String::new(), 0.0),
+            space_return: None,
         }
     }
 
@@ -259,8 +263,23 @@ impl Tab {
         self.after_move(ctx, came_from);
     }
 
+    pub fn can_go_back(&self) -> bool {
+        !self.back.is_empty() || self.view == TabView::Space
+    }
+
     pub fn go_back(&mut self, ctx: &egui::Context) {
+        // Back from the space screens is the folder you came from.
+        if self.view == TabView::Space {
+            self.view = TabView::Files;
+            return;
+        }
+        // Back to the space screen you jumped from (Show on a duplicate, a big file...).
+        let to_space = self.space_return.is_some_and(|n| n == self.back.len());
         if let Some(l) = self.back.pop() {
+            if to_space {
+                self.space_return = None;
+                self.view = TabView::Space;
+            }
             let old = std::mem::replace(&mut self.loc, l);
             let came_from = old.folder().map(Path::to_path_buf);
             self.forward.push(old);
@@ -270,6 +289,7 @@ impl Tab {
 
     pub fn go_forward(&mut self, ctx: &egui::Context) {
         if let Some(l) = self.forward.pop() {
+            self.view = TabView::Files;
             let old = std::mem::replace(&mut self.loc, l);
             self.back.push(old);
             self.after_move(ctx, None);
@@ -401,6 +421,22 @@ impl Tab {
                 return;
             }
         }
+    }
+
+    /// Show a fixed list of files (a finished "search" nobody typed).
+    pub fn show_list(&mut self, title: String, list: Vec<Entry>) {
+        let (_tx, rx) = channel();
+        let n = list.len() as u64;
+        self.entries = list;
+        self.search = Some(Search {
+            query: title,
+            rx,
+            cancel: Arc::new(AtomicBool::new(false)),
+            done: Arc::new(AtomicBool::new(true)),
+            scanned: Arc::new(std::sync::atomic::AtomicU64::new(n)),
+            took_ms: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            capped: Arc::new(AtomicBool::new(false)),
+        });
     }
 
     /// Search this folder and everything below it, or every drive (`roots`)

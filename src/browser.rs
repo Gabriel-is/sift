@@ -866,6 +866,22 @@ impl App {
                 self.actions.push(Action::CopyPath(vec![e.path.clone()]));
             }
         });
+        // A file the space scan found copies of: say where the others are.
+        if !e.is_dir {
+            if let Some(d) = self.space.dupe_of(&e.path) {
+                ui.add_space(12.0);
+                ui.label(RichText::new(format!("{} more {} of this file", d.paths.len() - 1, if d.paths.len() == 2 { "copy" } else { "copies" })).strong().color(th.text));
+                for p in d.paths.iter().filter(|p| **p != e.path).take(8) {
+                    let shown = p.parent().map(|x| x.display().to_string()).unwrap_or_default();
+                    if ui.add(egui::Label::new(RichText::new(shown).color(th.accent).small()).sense(Sense::click()).truncate()).on_hover_text(p.display().to_string()).clicked() {
+                        self.actions.push(Action::Reveal(p.clone()));
+                    }
+                }
+                if ui.button("Show all copies").clicked() {
+                    self.actions.push(Action::ShowFiles { title: format!("copies of {}", d.name), paths: d.paths.clone() });
+                }
+            }
+        }
     }
 
     // ------------------------------------------------------------ info card

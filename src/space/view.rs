@@ -47,6 +47,36 @@ pub struct SpaceState {
     pub gone: HashSet<PathBuf>,
     pub freed: u64,
     pub note: Option<String>,
+    /// Scans of other folders this session, so switching back is instant.
+    pub cache: std::collections::HashMap<PathBuf, ScanResult>,
+}
+
+/// Saved scans: one file per scanned folder in the config dir, written after
+/// each scan and read when that folder is opened again. A saved scan is
+/// shown at once and refreshed in the background.
+fn cache_file(root: &Path) -> PathBuf {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    root.hash(&mut h);
+    crate::settings::config_dir().join("scans").join(format!("{:016x}.bin", h.finish()))
+}
+
+/// Bump when ScanResult changes shape; older files are ignored.
+const CACHE_VERSION: u32 = 1;
+
+pub fn save_scan(r: &ScanResult) -> std::io::Result<()> {
+    let f = cache_file(&r.root);
+    std::fs::create_dir_all(f.parent().unwrap())?;
+    let tmp = f.with_extension("tmp");
+    let bytes = bincode::serialize(&(CACHE_VERSION, r)).map_err(std::io::Error::other)?;
+    std::fs::write(&tmp, bytes)?;
+    std::fs::rename(tmp, f)
+}
+
+pub fn load_scan(root: &Path) -> Option<ScanResult> {
+    let bytes = std::fs::read(cache_file(root)).ok()?;
+    let (v, r): (u32, ScanResult) = bincode::deserialize(&bytes).ok()?;
+    (v == CACHE_VERSION && r.root == root).then_some(r)
 }
 
 impl SpaceState {
@@ -55,8 +85,51 @@ impl SpaceState {
         if self.target.as_ref() == Some(&p) && (self.result.is_some() || self.job.is_some()) {
             return;
         }
-        self.target = Some(p);
-        self.rescan();
+        self.switch_to(p);
+    }
+
+    /// Show `p`: a scan from earlier (this session or saved) at once, with a
+    /// fresh scan running behind it; a scan from scratch otherwise.
+    pub fn switch_to(&mut self, p: PathBuf) {
+        if let Some(r) = self.result.take() {
+            self.cache.insert(r.root.clone(), r);
+        }
+        self.path.clear();
+        self.target = Some(p.clone());
+        let known = self.cache.remove(&p).or_else(|| load_scan(&p));
+        if let Some(r) = known {
+            let age = history::now() - r.started;
+            self.show(r, false);
+            if age > 120 {
+                self.rescan();
+            }
+        } else {
+            self.rescan();
+        }
+    }
+
+    /// Put a scan on screen (and remember it when it's new).
+    fn show(&mut self, r: ScanResult, fresh: bool) {
+        let cfg = crate::settings::config_dir();
+        if fresh {
+            history::record_scan(&cfg, &r);
+            let copy = r.clone();
+            std::thread::spawn(move || {
+                let _ = save_scan(&copy);
+            });
+        }
+        self.snapshots = history::snapshots_for(&cfg, &r.root);
+        self.samples = history::drive_samples(&cfg);
+        self.recycle = crate::fileops::recycle_bin_summary();
+        self.tips = tips::plan(&r.analysis, self.recycle);
+        // A refresh keeps you where you were on the map, if that's still there.
+        if r.tree.at(&self.path).is_none() {
+            self.path.clear();
+        }
+        self.gone.clear();
+        self.freed = 0;
+        self.stale = false;
+        self.result = Some(r);
     }
 
     pub fn rescan(&mut self) {
@@ -90,21 +163,15 @@ impl SpaceState {
         let r = j.result.lock().unwrap().take();
         self.job = None;
         match r {
-            Some(r) => {
-                let cfg = crate::settings::config_dir();
-                history::record_scan(&cfg, &r);
-                self.snapshots = history::snapshots_for(&cfg, &r.root);
-                self.samples = history::drive_samples(&cfg);
-                self.recycle = crate::fileops::recycle_bin_summary();
-                self.tips = tips::plan(&r.analysis, self.recycle);
-                self.path.clear();
-                self.gone.clear();
-                self.freed = 0;
-                self.stale = false;
-                self.result = Some(r);
-            }
-            None => self.note = Some("Scan stopped.".into()),
+            Some(r) => self.show(r, true),
+            None if self.result.is_none() => self.note = Some("Scan stopped.".into()),
+            None => {}
         }
+    }
+
+    /// The duplicate group `p` belongs to, in any scan this session.
+    pub fn dupe_of(&self, p: &Path) -> Option<scan::Dupe> {
+        self.result.iter().chain(self.cache.values()).flat_map(|r| r.analysis.dupes.iter()).find(|d| d.paths.iter().any(|x| x == p)).cloned()
     }
 
     /// Forget a recycled path everywhere on these screens.
@@ -145,22 +212,27 @@ impl App {
             egui::ComboBox::from_id_salt("space-target").selected_text(truncate(&current, 48)).width(260.0).show_ui(ui, |ui| {
                 for d in self.drives.clone() {
                     if ui.selectable_label(self.space.target.as_ref() == Some(&d.mount), format!("{}  ·  {} used", d.label, human_size(d.total - d.free))).clicked() {
-                        self.space.target = Some(d.mount.clone());
-                        self.space.rescan();
+                        self.space.switch_to(d.mount.clone());
                     }
                 }
                 let here = self.tabs[self.active].back.last().and_then(|l| l.folder().map(Path::to_path_buf));
                 for p in [dirs::home_dir(), dirs::download_dir(), here].into_iter().flatten() {
                     if ui.selectable_label(false, p.display().to_string()).clicked() {
-                        self.space.target = Some(p.clone());
-                        self.space.rescan();
+                        self.space.switch_to(p.clone());
                     }
                 }
             });
             if self.space.job.is_none() && self.space.target.is_some() && ui.button("Scan again").clicked() {
                 self.space.rescan();
             }
-            if self.space.stale && self.space.job.is_none() {
+            if let Some(j) = &self.space.job {
+                if self.space.result.is_some() {
+                    // Showing the saved scan while a fresh one runs.
+                    ui.spinner();
+                    let when = self.space.result.as_ref().map(|r| ago(r.started)).unwrap_or_default();
+                    ui.label(RichText::new(format!("Showing the scan from {when}; updating… {} files", j.files.load(Ordering::Relaxed))).color(th.text_weak).small());
+                }
+            } else if self.space.stale {
                 ui.label(RichText::new("Files changed since this scan").color(th.warn).small());
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -172,8 +244,10 @@ impl App {
         ui.add_space(8.0);
 
         if let Some(j) = self.space.job.clone() {
-            scanning_card(ui, &th, &j, &mut self.space);
-            return;
+            if self.space.result.is_none() {
+                scanning_card(ui, &th, &j, &mut self.space);
+                return;
+            }
         }
         if self.space.result.is_none() {
             self.space_intro(ui);
@@ -229,8 +303,7 @@ impl App {
                 ui.painter().text(pos2(x, rect.top() + 60.0), Align2::LEFT_CENTER, format!("{} used", human_size(d.total - d.free)), FontId::proportional(12.5), th.text_weak);
                 ui.painter().text(pos2(x, rect.top() + 80.0), Align2::LEFT_CENTER, format!("{} free", human_size(d.free)), FontId::proportional(12.5), th.text_faint);
                 if resp.clicked() {
-                    self.space.target = Some(d.mount.clone());
-                    self.space.rescan();
+                    self.space.switch_to(d.mount.clone());
                 }
             }
         });
@@ -512,7 +585,48 @@ impl App {
                             }
                         }
                     });
-                    if self.space.open_tip == Some(t.id) {
+                    if self.space.open_tip == Some(t.id) && t.id == "dupes" {
+                        // One group per file: every copy listed, and a way to see them side by side.
+                        ui.add_space(6.0);
+                        let mut groups: Vec<(String, u64, Vec<PathBuf>)> = Vec::new();
+                        for (p, b, _) in &items {
+                            let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                            match groups.last_mut() {
+                                Some(g) if g.0 == name && g.1 == *b => g.2.push(p.clone()),
+                                _ => groups.push((name, *b, vec![p.clone()])),
+                            }
+                        }
+                        for (name, b, paths) in groups.iter().take(100) {
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new(name).strong().color(th.text));
+                                ui.label(RichText::new(format!("{} × {} copies", human_size(*b), paths.len())).color(th.text_weak));
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    if ui.small_button("Show all copies").on_hover_text("Opens a tab listing every copy, with previews").clicked() {
+                                        self.actions.push(Action::ShowFiles { title: format!("copies of {name}"), paths: paths.clone() });
+                                    }
+                                });
+                            });
+                            for p in paths {
+                                ui.horizontal(|ui| {
+                                    ui.add_space(14.0);
+                                    let shown = p.parent().map(|d| d.display().to_string()).unwrap_or_default();
+                                    let r = ui.add(egui::Label::new(RichText::new(truncate(&shown, 90)).color(th.text_weak)).sense(Sense::click())).on_hover_text(p.display().to_string());
+                                    if r.double_clicked() {
+                                        reveal = Some(p.clone());
+                                    }
+                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                        if ui.small_button("Recycle").clicked() {
+                                            recycle.push(p.clone());
+                                        }
+                                        if ui.small_button("Show").clicked() {
+                                            reveal = Some(p.clone());
+                                        }
+                                    });
+                                });
+                            }
+                            ui.add_space(6.0);
+                        }
+                    } else if self.space.open_tip == Some(t.id) {
                         ui.add_space(6.0);
                         for (p, b, note) in items.iter().take(200) {
                             ui.horizontal(|ui| {

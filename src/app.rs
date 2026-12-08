@@ -48,6 +48,8 @@ pub enum Action {
     OpenInScrub(PathBuf),
     Analyze(PathBuf),
     SelectAll,
+    /// Open a tab listing these files (all copies of a duplicate...).
+    ShowFiles { title: String, paths: Vec<PathBuf> },
     Toast(String),
 }
 
@@ -563,9 +565,18 @@ impl App {
             }
             Action::Reveal(p) => {
                 if let Some(parent) = p.parent() {
+                    let from_space = self.tab_ref().view == TabView::Space;
                     self.tab().view = TabView::Files;
                     let t = self.tab();
+                    let depth = t.back.len();
                     t.go(Location::Folder(parent.to_path_buf()), ctx);
+                    if from_space {
+                        if t.back.len() == depth {
+                            // Already in that folder: still give Back a step to return on.
+                            t.back.push(t.loc.clone());
+                        }
+                        t.space_return = Some(t.back.len());
+                    }
                     t.select_after_load = vec![p];
                 }
             }
@@ -590,6 +601,13 @@ impl App {
             }
             Action::SelectAll => self.tab().select_all(),
             Action::Toast(s) => self.toast(s),
+            Action::ShowFiles { title, paths } => {
+                let mut t = Tab::new(Location::Computer);
+                t.show_list(title, paths.iter().filter_map(|p| entries::Entry::from_path(p).ok()).collect());
+                t.resort(self.settings.sort, self.settings.show_hidden);
+                self.tabs.push(t);
+                self.active = self.tabs.len() - 1;
+            }
         }
     }
 
@@ -814,7 +832,7 @@ impl App {
         let th = self.theme;
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 2.0;
-            let (can_back, can_fwd) = (!self.tab_ref().back.is_empty(), !self.tab_ref().forward.is_empty());
+            let (can_back, can_fwd) = (self.tab_ref().can_go_back(), !self.tab_ref().forward.is_empty());
             let can_up = self.tab_ref().loc != Location::Computer;
             if icons::button(ui, Icon::Back, 30.0, false, can_back, "Back (Alt+Left)").clicked() {
                 self.tab().go_back(ctx);
@@ -1222,7 +1240,8 @@ impl App {
             section(ui, &th, "Storage");
             let space_on = self.tab_ref().view == TabView::Space;
             if side_item(ui, &th, Icon::Pie, "What's using space", space_on, None).clicked() {
-                let target = self.current_dir().or_else(|| self.drives.first().map(|d| d.mount.clone()));
+                // Back to the last scan if there is one; else this folder.
+                let target = self.space.target.clone().or_else(|| self.current_dir()).or_else(|| self.drives.first().map(|d| d.mount.clone()));
                 if let Some(t) = target {
                     self.actions.push(Action::Analyze(t));
                 }

@@ -3,7 +3,22 @@
 
 use std::path::PathBuf;
 
-use super::scan::{Analysis, REENCODE_SAVE};
+use super::scan::{Analysis, Dupe, REENCODE_SAVE};
+
+/// Copies worth suggesting: not program files (apps ship their own copies of
+/// the same DLLs, and removing one breaks that app) or system files.
+pub fn worth_deduping(d: &Dupe) -> bool {
+    let ext = d.name.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase()).unwrap_or_default();
+    if matches!(ext.as_str(), "dll" | "exe" | "sys" | "so" | "dylib" | "pak" | "dat" | "bin" | "node" | "msi" | "cab" | "winmd" | "pdb") {
+        return false;
+    }
+    !d.paths.iter().any(|p| {
+        let s = p.to_string_lossy().to_ascii_lowercase().replace('\\', "/");
+        ["/windows/", "/program files", "/programdata/", "/appdata/local/microsoft/", "/$recycle.bin/", "/usr/", "/opt/", "/.cache/", "/node_modules/", "/steamapps/common/"]
+            .iter()
+            .any(|x| s.contains(x))
+    })
+}
 
 #[derive(Clone, Debug)]
 pub struct Tip {
@@ -70,10 +85,11 @@ pub fn plan(a: &Analysis, recycle_bin: Option<(u64, usize)>) -> Vec<Tip> {
         });
     }
 
-    let dupe_bytes: u64 = a.dupes.iter().map(|d| d.size * (d.paths.len() as u64 - 1)).sum();
+    let dupes: Vec<&Dupe> = a.dupes.iter().filter(|d| worth_deduping(d)).collect();
+    let dupe_bytes: u64 = dupes.iter().map(|d| d.size * (d.paths.len() as u64 - 1)).sum();
     if dupe_bytes > 0 {
         let mut items = Vec::new();
-        for d in &a.dupes {
+        for d in &dupes {
             for p in &d.paths {
                 items.push((p.clone(), d.size, format!("{} copies", d.paths.len())));
             }
@@ -83,7 +99,7 @@ pub fn plan(a: &Analysis, recycle_bin: Option<(u64, usize)>) -> Vec<Tip> {
             title: "Likely duplicates".into(),
             bytes: dupe_bytes,
             estimate: false,
-            detail: format!("{} that exist more than once with the same name and size.", plural(a.dupes.len() as u64, "big file", "big files")),
+            detail: format!("{} that exist more than once with the same name and size.", plural(dupes.len() as u64, "big file", "big files")),
             how: "Hover a copy to preview it, keep the one in the right place, recycle the others.".into(),
             items,
             bulk_ok: false,
@@ -141,13 +157,21 @@ pub fn plan(a: &Analysis, recycle_bin: Option<(u64, usize)>) -> Vec<Tip> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::space::scan::{Dupe, Junk};
+    use crate::space::scan::Junk;
+
+    #[test]
+    fn program_files_copies_are_not_suggested() {
+        let d = |name: &str, paths: &[&str]| Dupe { name: name.into(), size: 1, paths: paths.iter().map(|p| p.into()).collect() };
+        assert!(!worth_deduping(&d("msedge.dll", &["C:\\Program Files\\A\\msedge.dll", "C:\\Program Files (x86)\\B\\msedge.dll"])));
+        assert!(!worth_deduping(&d("big.mkv", &["C:\\Windows\\x\\big.mkv", "D:\\big.mkv"])));
+        assert!(worth_deduping(&d("big.mkv", &["C:\\Users\\g\\Videos\\big.mkv", "D:\\Backup\\big.mkv"])));
+    }
 
     #[test]
     fn plan_sorts_and_counts() {
         let mut a = Analysis::default();
-        a.junk.push(Junk { path: "p/node_modules".into(), kind: "build", reason: "npm", bytes: 500, files: 9 });
-        a.junk.push(Junk { path: "p/_junk".into(), kind: "marked", reason: "marked", bytes: 50, files: 1 });
+        a.junk.push(Junk { path: "p/node_modules".into(), kind: "build".into(), reason: "npm".into(), bytes: 500, files: 9 });
+        a.junk.push(Junk { path: "p/_junk".into(), kind: "marked".into(), reason: "marked".into(), bytes: 50, files: 1 });
         a.dupes.push(Dupe { name: "a.mkv".into(), size: 1000, paths: vec!["x/a.mkv".into(), "y/a.mkv".into(), "z/a.mkv".into()] });
         a.reencode = (2, 10_000);
         let t = plan(&a, Some((70, 3)));

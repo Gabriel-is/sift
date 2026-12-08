@@ -11,6 +11,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use rayon::prelude::*;
+use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 
 use super::categories as cat;
 
@@ -26,7 +28,7 @@ const REENCODE_MIN: u64 = 700 * 1024 * 1024;
 pub const REENCODE_SAVE: f64 = 0.45;
 const LARGEST_KEEP: usize = 200;
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Node {
     pub name: String,
     pub size: u64,
@@ -77,24 +79,24 @@ impl Node {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Junk {
     pub path: PathBuf,
     /// "build", "marked", "cache"
-    pub kind: &'static str,
-    pub reason: &'static str,
+    pub kind: Cow<'static, str>,
+    pub reason: Cow<'static, str>,
     pub bytes: u64,
     pub files: u64,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Dupe {
     pub name: String,
     pub size: u64,
     pub paths: Vec<PathBuf>,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Analysis {
     /// category id -> (bytes, files)
     pub cats: HashMap<String, (u64, u64)>,
@@ -114,7 +116,7 @@ pub struct Analysis {
     pub exts: Vec<(String, u64, u64)>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ScanResult {
     pub root: PathBuf,
     pub tree: Node,
@@ -316,7 +318,7 @@ fn scan_dir(ctx: &Ctx, path: &Path, name: String, info: DirInfo) -> Node {
             let mut forced = info.forced;
             if forced.is_none() {
                 if let Some((kind, reason, c)) = junk_kind(&path_l, &name_l, has_cargo) {
-                    junk_here.push(Junk { path: p.clone(), kind, reason, bytes: 0, files: 0 });
+                    junk_here.push(Junk { path: p.clone(), kind: kind.into(), reason: reason.into(), bytes: 0, files: 0 });
                     // Index fixed up when merged (local index for now).
                     forced = Some((c, usize::MAX - (junk_here.len() - 1)));
                 }
@@ -506,7 +508,7 @@ pub fn run(job: &ScanJob) -> Option<ScanResult> {
         let info = match forced {
             Some((kind, reason, c)) => {
                 let mut acc = ctx.acc.lock().unwrap();
-                acc.junk.push(Junk { path: root.clone(), kind, reason, bytes: 0, files: 0 });
+                acc.junk.push(Junk { path: root.clone(), kind: kind.into(), reason: reason.into(), bytes: 0, files: 0 });
                 DirInfo { forced: Some((c, acc.junk.len() - 1)), in_repo }
             }
             None => DirInfo { forced: None, in_repo },
@@ -620,6 +622,10 @@ mod tests {
         // node_modules counted as build junk with its size.
         let j = r.analysis.junk.iter().find(|j| j.kind == "build").unwrap();
         assert!(j.path.ends_with("node_modules") && j.files == 1 && j.bytes >= 50_000);
+        // Saved scans round-trip (the space view reopens from them).
+        let bytes = bincode::serialize(&r).unwrap();
+        let back: ScanResult = bincode::deserialize(&bytes).unwrap();
+        assert_eq!((back.tree.size, back.tree.files, back.analysis.junk.len()), (t.size, t.files, r.analysis.junk.len()));
         assert!(r.analysis.cats.get("buildjunk").is_some_and(|c| c.1 == 1));
         assert!(r.analysis.cats.get("movies").is_some_and(|c| c.1 == 1));
         assert!(r.analysis.cats.get("code").is_some(), "files in a git repo count as code");
