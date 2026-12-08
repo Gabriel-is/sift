@@ -105,6 +105,8 @@ pub struct App {
     pub space: SpaceState,
     pub address_edit: Option<String>,
     pub focus_search: bool,
+    /// A group being renamed: (index, text).
+    pub group_edit: Option<(usize, String)>,
     /// When to start the search typed so far (search-as-you-type, debounced).
     pub search_due: Option<f64>,
     pub image_preview: Option<(PathBuf, Option<egui::TextureHandle>)>,
@@ -205,6 +207,7 @@ impl App {
             space: SpaceState::default(),
             address_edit: None,
             focus_search: false,
+            group_edit: None,
             search_due: None,
             image_preview: None,
             text_preview: None,
@@ -1204,25 +1207,56 @@ impl App {
                 let r = side_item(ui, &th, icon, label, on, None);
                 self.side_item_actions(&r, &p);
             }
-            if self.settings.pinned.iter().any(|p| p.is_dir()) {
-                ui.add_space(8.0);
-                section(ui, &th, "Pinned");
-                for p in self.settings.pinned.clone() {
-                    if !p.is_dir() {
-                        continue;
+            ui.add_space(8.0);
+            section(ui, &th, "Pinned");
+            if self.settings.pinned.is_empty() {
+                ui.label(RichText::new("Right-click a folder → Pin, or drag one here.").color(th.text_faint).small());
+                let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 6.0), Sense::hover());
+                let _ = r;
+                if let Some(p) = resp.dnd_release_payload::<crate::browser::DragFiles>() {
+                    for f in p.0.iter().filter(|f| f.is_dir()) {
+                        self.actions.push(Action::Pin(f.clone()));
                     }
-                    let label = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| p.display().to_string());
-                    let on = cur.folder() == Some(&p);
-                    let r = side_item(ui, &th, Icon::Star, &label, on, None);
-                    self.side_item_actions(&r, &p);
-                    r.context_menu(|ui| {
-                        if ui.button("Unpin").clicked() {
-                            self.actions.push(Action::Unpin(p.clone()));
-                            ui.close_menu();
-                        }
-                    });
                 }
             }
+            let mut reorder = None;
+            for (i, p) in self.settings.pinned.clone().into_iter().enumerate() {
+                let label = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| p.display().to_string());
+                let on = cur.folder() == Some(&p);
+                let r = side_item(ui, &th, Icon::Star, &label, on, None);
+                let r = if p.is_dir() { r } else { r.on_hover_text("This folder isn't there right now (drive unplugged?)") };
+                if r.drag_started() {
+                    r.dnd_set_drag_payload(SideDrag(i));
+                }
+                if let Some(d) = r.dnd_release_payload::<SideDrag>() {
+                    reorder = Some((d.0, i));
+                }
+                if let Some(d) = r.dnd_hover_payload::<SideDrag>() {
+                    if d.0 != i {
+                        let y = if d.0 > i { r.rect.top() } else { r.rect.bottom() };
+                        ui.painter().hline(r.rect.x_range(), y, Stroke::new(2.0_f32, th.accent));
+                    }
+                }
+                self.side_item_actions(&r, &p);
+                let groups: Vec<String> = self.settings.groups.iter().map(|g| g.name.clone()).collect();
+                r.context_menu(|ui| {
+                    if ui.button("Unpin").clicked() {
+                        self.actions.push(Action::Unpin(p.clone()));
+                        ui.close_menu();
+                    }
+                    for (gi, g) in groups.iter().enumerate() {
+                        if ui.button(format!("Add to group \"{g}\"")).clicked() {
+                            self.group_add(gi, std::slice::from_ref(&p));
+                            ui.close_menu();
+                        }
+                    }
+                });
+            }
+            if let Some((from, to)) = reorder {
+                crate::settings::move_item(&mut self.settings.pinned, from, to);
+                self.save_soon();
+            }
+            self.groups_section(ui, &th);
             ui.add_space(8.0);
             section(ui, &th, "Drives");
             let on = cur == Location::Computer;
@@ -1255,6 +1289,152 @@ impl App {
             }
             ui.add_space(12.0);
         });
+    }
+
+    /// Groups: named sets of folders that open together as tabs.
+    fn groups_section(&mut self, ui: &mut egui::Ui, th: &Theme) {
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            section(ui, th, "Groups");
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if icons::button(ui, Icon::Plus, 20.0, false, true, "Save the open tabs as a group").clicked() {
+                    let paths: Vec<PathBuf> = self.tabs.iter().filter_map(|t| t.loc.folder().map(Path::to_path_buf)).collect();
+                    let name = format!("Group {}", self.settings.groups.len() + 1);
+                    self.settings.groups.push(crate::settings::Group { name: name.clone(), paths });
+                    self.group_edit = Some((self.settings.groups.len() - 1, name));
+                    self.save_soon();
+                }
+            });
+        });
+        if self.settings.groups.is_empty() {
+            ui.label(RichText::new("Open the folders you use together in tabs, then + saves them as a group.").color(th.text_faint).small());
+            return;
+        }
+        let mut remove = None;
+        let mut reorder = None;
+        for (gi, g) in self.settings.groups.clone().into_iter().enumerate() {
+            if let Some((ei, text)) = &mut self.group_edit {
+                if *ei == gi {
+                    let r = ui.add(egui::TextEdit::singleline(text).desired_width(f32::INFINITY));
+                    if !r.has_focus() && !r.lost_focus() {
+                        r.request_focus();
+                    }
+                    if r.lost_focus() {
+                        let name = text.trim().to_string();
+                        if !name.is_empty() {
+                            self.settings.groups[gi].name = name;
+                            self.save_soon();
+                        }
+                        self.group_edit = None;
+                    }
+                    continue;
+                }
+            }
+            let r = side_item(ui, th, Icon::Folder, &format!("{}  ·  {}", g.name, g.paths.len()), false, None);
+            let tip = g.paths.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join("\n");
+            let r = r.on_hover_text(format!("Opens these as tabs:\n{tip}"));
+            if r.clicked() {
+                self.open_group(&g, false);
+            }
+            if r.drag_started() {
+                r.dnd_set_drag_payload(SideDrag(1000 + gi));
+            }
+            if let Some(d) = r.dnd_release_payload::<SideDrag>() {
+                if d.0 >= 1000 {
+                    reorder = Some((d.0 - 1000, gi));
+                } else if let Some(p) = self.settings.pinned.get(d.0).cloned() {
+                    self.group_add(gi, &[p]);
+                }
+            }
+            if let Some(p) = r.dnd_release_payload::<crate::browser::DragFiles>() {
+                let dirs: Vec<PathBuf> = p.0.iter().filter(|f| f.is_dir()).cloned().collect();
+                self.group_add(gi, &dirs);
+            }
+            let here = self.current_dir();
+            r.context_menu(|ui| {
+                if ui.button("Open as tabs").clicked() {
+                    self.open_group(&g, false);
+                    ui.close_menu();
+                }
+                if ui.button("Open instead of the current tabs").clicked() {
+                    self.open_group(&g, true);
+                    ui.close_menu();
+                }
+                if let Some(h) = &here {
+                    if !g.paths.contains(h) && ui.button("Add this folder").clicked() {
+                        self.group_add(gi, std::slice::from_ref(h));
+                        ui.close_menu();
+                    }
+                }
+                if ui.button("Replace with the open tabs").clicked() {
+                    self.settings.groups[gi].paths = self.tabs.iter().filter_map(|t| t.loc.folder().map(Path::to_path_buf)).collect();
+                    self.save_soon();
+                    ui.close_menu();
+                }
+                ui.menu_button("Remove a folder", |ui| {
+                    for p in &g.paths {
+                        if ui.button(p.display().to_string()).clicked() {
+                            self.settings.groups[gi].paths.retain(|x| x != p);
+                            self.save_soon();
+                            ui.close_menu();
+                        }
+                    }
+                });
+                if ui.button("Rename").clicked() {
+                    self.group_edit = Some((gi, g.name.clone()));
+                    ui.close_menu();
+                }
+                if ui.button("Delete group").clicked() {
+                    remove = Some(gi);
+                    ui.close_menu();
+                }
+            });
+        }
+        if let Some((from, to)) = reorder {
+            crate::settings::move_item(&mut self.settings.groups, from, to);
+            self.save_soon();
+        }
+        if let Some(i) = remove {
+            self.settings.groups.remove(i);
+            self.save_soon();
+        }
+    }
+
+    fn group_add(&mut self, gi: usize, paths: &[PathBuf]) {
+        if let Some(g) = self.settings.groups.get_mut(gi) {
+            for p in paths {
+                if !g.paths.contains(p) {
+                    g.paths.push(p.clone());
+                }
+            }
+            self.save_soon();
+        }
+    }
+
+    /// Open every folder of a group in its own tab (skipping ones already
+    /// open), or swap the current tabs for them.
+    fn open_group(&mut self, g: &crate::settings::Group, replace: bool) {
+        let ctx = (*self.repaint).clone();
+        if replace {
+            self.tabs.clear();
+        }
+        let mut first = None;
+        for p in g.paths.iter().filter(|p| p.is_dir()) {
+            if let Some(i) = self.tabs.iter().position(|t| t.loc.folder() == Some(p.as_path())) {
+                first.get_or_insert(i);
+                continue;
+            }
+            let mut t = Tab::new(Location::Folder(p.clone()));
+            t.reload(&ctx);
+            self.tabs.push(t);
+            first.get_or_insert(self.tabs.len() - 1);
+        }
+        if self.tabs.is_empty() {
+            let mut t = Tab::new(Location::Computer);
+            t.reload(&ctx);
+            self.tabs.push(t);
+        }
+        self.active = first.unwrap_or(0).min(self.tabs.len() - 1);
     }
 
     fn side_item_actions(&mut self, r: &egui::Response, p: &Path) {
@@ -1452,6 +1632,10 @@ pub fn truncate(s: &str, max: usize) -> String {
     }
 }
 
+/// Dragging a pinned folder (by index) in the sidebar, to reorder it or drop it on a group.
+#[derive(Clone, Copy)]
+struct SideDrag(usize);
+
 fn section(ui: &mut egui::Ui, th: &Theme, title: &str) {
     ui.add_space(2.0);
     ui.label(RichText::new(title).color(th.text_faint).size(11.5).strong());
@@ -1460,8 +1644,8 @@ fn section(ui: &mut egui::Ui, th: &Theme, title: &str) {
 
 fn side_item(ui: &mut egui::Ui, th: &Theme, icon: Icon, label: &str, on: bool, bar: Option<f32>) -> egui::Response {
     let h = if bar.is_some() { 40.0 } else { 28.0 };
-    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), h), Sense::click());
-    let drop_hover = resp.dnd_hover_payload::<crate::browser::DragFiles>().is_some();
+    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), h), Sense::click_and_drag());
+    let drop_hover = resp.dnd_hover_payload::<crate::browser::DragFiles>().is_some() || resp.dnd_hover_payload::<SideDrag>().is_some();
     if on || resp.hovered() || drop_hover {
         ui.painter().rect_filled(rect, CornerRadius::same(7), if on || drop_hover { th.selected } else { th.hover });
     }

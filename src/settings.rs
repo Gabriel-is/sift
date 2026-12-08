@@ -34,10 +34,26 @@ pub struct Settings {
     /// Hover previews at all (off = still thumbnails only).
     pub hover_play: bool,
     pub pinned: Vec<PathBuf>,
+    /// Named sets of folders that open together as tabs ("Work", "Videos").
+    pub groups: Vec<Group>,
     pub recent: Vec<PathBuf>,
     /// Folders open in tabs when sift closed.
     pub tabs: Vec<PathBuf>,
     pub details_cols: [f32; 3],
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, Default, PartialEq)]
+pub struct Group {
+    pub name: String,
+    pub paths: Vec<PathBuf>,
+}
+
+/// Move item `from` to sit where item `to` is (drag to reorder).
+pub fn move_item<T>(v: &mut Vec<T>, from: usize, to: usize) {
+    if from < v.len() && to < v.len() && from != to {
+        let x = v.remove(from);
+        v.insert(to, x);
+    }
 }
 
 impl Default for Settings {
@@ -56,6 +72,7 @@ impl Default for Settings {
             hover_sound: false,
             hover_play: true,
             pinned: Vec::new(),
+            groups: Vec::new(),
             recent: Vec::new(),
             tabs: Vec::new(),
             details_cols: [170.0, 150.0, 90.0],
@@ -95,6 +112,25 @@ impl Settings {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn move_item_reorders() {
+        let mut v = vec!['a', 'b', 'c', 'd'];
+        super::move_item(&mut v, 0, 2);
+        assert_eq!(v, ['b', 'c', 'a', 'd']);
+        super::move_item(&mut v, 3, 0);
+        assert_eq!(v, ['d', 'b', 'c', 'a']);
+        super::move_item(&mut v, 9, 0);
+        assert_eq!(v.len(), 4);
+    }
+
+    #[test]
+    fn groups_survive_a_save() {
+        let mut s = super::Settings::default();
+        s.groups.push(super::Group { name: "Work".into(), paths: vec!["/a".into(), "/b".into()] });
+        let back: super::Settings = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
+        assert_eq!(back.groups, s.groups);
+    }
+
     use super::*;
 
     #[test]
