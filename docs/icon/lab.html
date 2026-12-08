@@ -1,0 +1,142 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Trees icon lab</title>
+<meta name="claude:search" content="An icon editor for a tree-and-sun app icon. Sliders, color pickers and drag handles change the tree's branches, the sun, the hill and the background, with live previews from 256 down to 16 pixels on light and dark. Copy the settings or the SVG when it looks right. Like a mini vector icon designer.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Hanken+Grotesk:wght@300;400;600&display=swap" rel="stylesheet">
+<style>
+/* VOICE: a quiet workbench; the icon is the hero, controls are tools.
+   IDEA: a designer's icon sheet: one big master, the size ladder below.
+   PICTURE: the live icon, large, draggable sun.
+   COLOUR and TYPE: near-black workbench at night, warm paper by day; Hanken Grotesk.
+   LAYOUT: preview left, controls right; stacks under 900px. */
+:root{color-scheme:light dark;--bg:light-dark(#efeae0,#121215);--panel:light-dark(#faf7f1,#1b1b20);--ink:light-dark(#1a1a1f,#ece7dc);--mute:light-dark(#6b665c,#9a958b);--line:light-dark(#d8d1c3,#2b2b33);--acc:#b53a10}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.5 "Hanken Grotesk",system-ui,sans-serif;overflow-x:clip}
+.wrap{display:grid;grid-template-columns:minmax(0,1.1fr) minmax(0,1fr);gap:20px;padding:20px max(3vw,14px);max-width:1400px;margin:0 auto}
+h1{font-weight:300;font-size:34px;line-height:1.05;margin:0 0 4px}
+.sub{color:var(--mute);margin:0 0 16px}
+.stage{background:var(--panel);border:1px solid var(--line);border-radius:18px;padding:18px;display:flex;flex-direction:column;align-items:center;gap:16px}
+#master{width:min(100%,380px);aspect-ratio:1;touch-action:none;cursor:grab}
+#master svg,.lad svg{width:100%;height:100%;display:block}
+.ladder{display:flex;gap:14px;align-items:flex-end;flex-wrap:wrap;justify-content:center;padding:12px;border-radius:12px;width:100%}
+.ladder.dark{background:#202024}.ladder.light{background:#f3f1ec}
+.lad{flex:none}
+.hint{font-size:13px;color:var(--mute)}
+.panel{background:var(--panel);border:1px solid var(--line);border-radius:18px;padding:14px 16px}
+details{border-bottom:1px solid var(--line);padding:8px 0}details:last-of-type{border:0}
+summary{cursor:pointer;font-weight:600;padding:6px 0;list-style:none}summary::-webkit-details-marker{display:none}
+summary::before{content:"▸ ";color:var(--mute)}details[open] summary::before{content:"▾ "}
+.r{display:grid;grid-template-columns:118px minmax(0,1fr) 46px;align-items:center;gap:10px;min-height:36px}
+.r label{font-size:14px}.r output{font-size:13px;color:var(--mute);text-align:right;font-variant-numeric:tabular-nums}
+input[type=range]{width:100%;accent-color:var(--acc);height:28px}
+input[type=color]{width:100%;height:32px;border:1px solid var(--line);border-radius:8px;background:none;padding:2px}
+select{width:100%;height:34px;border-radius:8px;border:1px solid var(--line);background:var(--bg);color:var(--ink);font:inherit;padding:0 8px}
+.btns{display:flex;flex-wrap:wrap;gap:8px;margin-top:12px}
+button{font:inherit;font-size:14px;min-height:40px;padding:0 14px;border-radius:10px;border:1px solid var(--line);background:var(--bg);color:var(--ink);cursor:pointer}
+button.main{background:var(--acc);border-color:var(--acc);color:#fff}
+button:focus-visible,input:focus-visible,select:focus-visible{outline:2px solid var(--acc);outline-offset:2px}
+.msg{font-size:13px;color:var(--mute);min-height:20px;margin-top:6px}
+textarea{width:100%;min-height:90px;font:12px/1.4 ui-monospace,monospace;border-radius:8px;border:1px solid var(--line);background:var(--bg);color:var(--ink);padding:8px}
+@media(max-width:900px){.wrap{grid-template-columns:minmax(0,1fr)}}
+</style>
+</head>
+<body>
+<div class="wrap">
+<section>
+<h1>Trees icon lab</h1>
+<p class="sub">Drag the sun on the big icon. Small sizes have their own detail and thickness under “Small sizes”.</p>
+<div class="stage">
+<div id="master" aria-label="Icon preview, drag to move the sun"></div>
+<div class="ladder light" id="ladL"></div>
+<div class="ladder dark" id="ladD"></div>
+<div class="hint">256 · 128 · 64 · 32 · 16 px, on light and on a dark taskbar</div>
+</div>
+</section>
+<section class="panel" id="ctl">
+<div class="r"><label for="preset">Start from</label><select id="preset"><option value="ortho">Tree-view branches (current pick)</option><option value="organic">12: organic branches</option><option value="leafy">12: with leaves</option></select><span></span></div>
+<div id="groups"></div>
+<div class="btns"><button class="main" id="copyJ">Copy settings for Claude</button><button id="copyS">Copy SVG (256)</button><button id="undo">Undo</button><button id="reset">Reset</button></div>
+<div class="msg" id="msg" role="status"></div>
+<details><summary>Paste settings</summary><textarea id="paste" placeholder='{"trunk":20,...}'></textarea><button id="load">Load pasted settings</button></details>
+</section>
+</div>
+<script>
+window.addEventListener("error",e=>{const m=document.getElementById("msg");if(m)m.textContent="Page error: "+e.message});
+(function(){"use strict";
+const G=[
+["Colors",[["bgMode","Background","sel",["flat","linear","radial"]],["bg1","Background 1","col"],["bg2","Background 2","col"],["sun","Sun","col"],["tree","Tree","col"],["hillC","Hill","col"]]],
+["Sun",[["sunOn","Show sun","sel",["yes","no"]],["sx","Across",0,100,.5],["sy","Up/down",0,100,.5],["sr","Size",5,50,.5],["sym","Lock to center","sel",["yes","no"]]]],
+["Tree",[["style","Branches","sel",["ortho","organic"]],["depth","Levels",0,5,1],["trunk","Trunk length",8,40,.5],["base","Trunk base",60,100,.5],["half","Spread",4,40,.5],["spreadK","Spread shrink",.3,.9,.01],["lenK","Length shrink",.4,.95,.01],["w","Line weight",1,20,.1],["wK","Weight shrink",.4,1,.01],["bar","Crossbar weight",.4,1.4,.01],["cap","Line ends","sel",["round","square","butt"]],["seed","Organic seed",1,99,1],["leaves","Leaves","sel",["no","yes"]],["leafR","Leaf size",1,12,.1]]],
+["Hill",[["hillOn","Show hill","sel",["yes","no"]],["hy","Hill height",80,120,.5],["hrx","Hill width",20,80,.5],["hry","Hill roundness",4,40,.5]]],
+["Frame",[["corner","Corner radius",0,50,.5],["pad","Zoom out",0,20,.5]]],
+["Small sizes",[["d64","64 px levels",0,5,1],["w64","64 px weight ×",1,3,.05],["d32","32 px levels",0,5,1],["w32","32 px weight ×",1,4,.05],["d16","16 px levels",0,5,1],["w16","16 px weight ×",1,5,.05],["s16","16 px sun size +",0,15,.5]]]
+];
+const BASE={bgMode:"flat",bg1:"#d9d2c4",bg2:"#e8a46a",sun:"#b53a10",tree:"#1a1a1f",hillC:"#1a1a1f",sunOn:"yes",sx:50,sy:52,sr:38,sym:"yes",depth:3,trunk:20,base:88,half:19,spreadK:.55,lenK:.72,w:6.5,wK:.72,bar:.85,cap:"round",seed:12,leaves:"no",leafR:6,hillOn:"yes",hy:104,hrx:56,hry:17,corner:22,pad:0,d64:2,w64:1.5,d32:2,w32:2,d16:1,w16:2.6,s16:2};
+const PRE={ortho:{style:"ortho"},organic:{style:"organic",depth:4,trunk:22,base:86,w:6.5,wK:.64,cap:"round",d64:3,d32:2,d16:1},leafy:{style:"organic",depth:4,trunk:22,base:86,w:6.5,wK:.64,leaves:"yes",leafR:6,d64:3,d32:2,d16:2}};
+let S=load()||{...BASE,...PRE.ortho};const hist=[];
+function load(){try{return JSON.parse(localStorage.getItem("treesIcon")||"null")}catch(e){return null}}
+function save(){try{localStorage.setItem("treesIcon",JSON.stringify(S))}catch(e){}}
+const groups=document.getElementById("groups");
+groups.innerHTML=G.map(([t,rows],gi)=>`<details ${gi<3?"open":""}><summary>${t}</summary>${rows.map(([k,l,a,b,c])=>{
+if(a==="sel")return `<div class="r"><label for="${k}">${l}</label><select id="${k}">${b.map(o=>`<option>${o}</option>`).join("")}</select><span></span></div>`;
+if(a==="col")return `<div class="r"><label for="${k}">${l}</label><input type="color" id="${k}"><span></span></div>`;
+return `<div class="r"><label for="${k}">${l}</label><input type="range" id="${k}" min="${a}" max="${b}" step="${c}"><output id="o_${k}"></output></div>`}).join("")}</details>`).join("");
+const keys=G.flatMap(g=>g[1].map(r=>r[0]));
+function sync(){for(const k of keys){const e=document.getElementById(k);if(!e)continue;e.value=S[k];const o=document.getElementById("o_"+k);if(o)o.textContent=(+S[k]).toFixed(S[k]%1?2:0).replace(/\.?0+$/,"")||"0"}}
+let pushT=0;function push(){const now=Date.now();if(now-pushT>600)hist.push(JSON.stringify(S));pushT=now;if(hist.length>60)hist.shift()}
+groups.addEventListener("input",e=>{const k=e.target.id;if(!keys.includes(k))return;push();const v=e.target.value;S[k]=e.target.type==="range"?+v:v;if(k==="sym"&&v==="yes")S.sx=50;sync();draw()});
+function rng(s){return()=>{s=(s*16807)%2147483647;return(s-1)/2147483646}}
+function tree(depth,wMul){
+const segs=[],tips=[];const w0=S.w*wMul;
+if(S.style==="ortho"){
+(function o(x,y,half,len,w,d){const ty=y-len;segs.push(`<path d="M${x.toFixed(2)} ${y.toFixed(2)} V${ty.toFixed(2)}" stroke-width="${w.toFixed(2)}"/>`);
+if(d<=0){tips.push([x,ty]);return}
+segs.push(`<path d="M${(x-half).toFixed(2)} ${ty.toFixed(2)} H${(x+half).toFixed(2)}" stroke-width="${(w*S.bar).toFixed(2)}"/>`);
+o(x-half,ty,half*S.spreadK,len*S.lenK,w*S.wK,d-1);o(x+half,ty,half*S.spreadK,len*S.lenK,w*S.wK,d-1)})(50,S.base,S.half,S.trunk,w0,depth);
+}else{
+const R=rng(1000+S.seed*97);const flat=1+S.half/76;
+(function g(x,y,a,len,w,d){const ex=x+Math.cos(a)*len*(1+(flat-1)*Math.abs(Math.cos(a))),ey=y-Math.sin(a)*len*.92;
+const mx=(x+ex)/2+(R()-.5)*len*.25,my=(y+ey)/2+(R()-.5)*len*.15;
+segs.push(`<path d="M${x.toFixed(2)} ${y.toFixed(2)} Q${mx.toFixed(2)} ${my.toFixed(2)} ${ex.toFixed(2)} ${ey.toFixed(2)}" stroke-width="${w.toFixed(2)}"/>`);
+if(d<=0){tips.push([ex,ey]);return}
+const k=d>2?2:(R()<.5?2:3);
+for(let i=0;i<k;i++){let sp=(k===2?(i?1:-1)*(.45+R()*.3):(i-1)*.65+(R()-.5)*.2);let na=a+sp;na=Math.PI/2+(na-Math.PI/2)*1.15;na=Math.max(.15,Math.min(Math.PI-.15,na));g(ex,ey,na,len*S.lenK*(.92+R()*.14),w*S.wK,d-1)}})(50,S.base,Math.PI/2,S.trunk,w0,depth);
+}
+let leaves="";if(S.leaves==="yes"){const R2=rng(7+S.seed);for(const[x,y]of tips)for(let k=0;k<3;k++)leaves+=`<circle cx="${(x+(R2()-.5)*S.leafR*1.2).toFixed(2)}" cy="${(y-2+(R2()-.5)*S.leafR).toFixed(2)}" r="${(S.leafR*(.75+R2()*.6)).toFixed(2)}"/>`}
+return{segs,leaves}}
+function svg(size,id){
+let depth=S.depth,wm=1,sr=S.sr;
+if(size<=16){depth=S.d16;wm=S.w16;sr=S.sr+S.s16}else if(size<=32){depth=S.d32;wm=S.w32}else if(size<=64){depth=S.d64;wm=S.w64}
+const t=tree(depth,wm),p=S.pad,vb=`${-p} ${-p} ${100+2*p} ${100+2*p}`;
+let bg=S.bg1,defs=`<clipPath id="c${id}"><rect x="${-p}" y="${-p}" width="${100+2*p}" height="${100+2*p}" rx="${S.corner*(1+p/50)}"/></clipPath>`;
+if(S.bgMode!=="flat"){defs+=S.bgMode==="linear"?`<linearGradient id="g${id}" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="${S.bg1}"/><stop offset="1" stop-color="${S.bg2}"/></linearGradient>`:`<radialGradient id="g${id}" cx="${S.sx}%" cy="${S.sy}%" r="75%"><stop offset="0" stop-color="${S.bg2}"/><stop offset="1" stop-color="${S.bg1}"/></radialGradient>`;bg=`url(#g${id})`}
+const sx=S.sym==="yes"?50:S.sx;
+return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="${vb}"><defs>${defs}</defs><g clip-path="url(#c${id})"><rect x="${-p}" y="${-p}" width="${100+2*p}" height="${100+2*p}" fill="${bg}"/>${S.sunOn==="yes"?`<circle cx="${sx}" cy="${S.sy}" r="${sr}" fill="${S.sun}"/>`:""}<g stroke="${S.tree}" fill="none" stroke-linecap="${S.cap}" stroke-linejoin="${S.cap==="round"?"round":"miter"}">${t.segs.join("")}</g><g fill="${S.tree}">${t.leaves}</g>${S.hillOn==="yes"?`<ellipse cx="50" cy="${S.hy}" rx="${S.hrx}" ry="${S.hry}" fill="${S.hillC}"/>`:""}</g></svg>`}
+const M=document.getElementById("master"),LL=document.getElementById("ladL"),LD=document.getElementById("ladD");
+const SZ=[256,128,64,32,16];
+LL.innerHTML=LD.innerHTML=SZ.map(s=>`<div class="lad" style="width:${s}px;height:${s}px"></div>`).join("");
+function draw(){M.innerHTML=svg(256,"m");[LL,LD].forEach((L,j)=>[...L.children].forEach((c,i)=>c.innerHTML=svg(SZ[i],`l${j}${i}`)));save()}
+let drag=false;
+function pt(e){const r=M.getBoundingClientRect(),p=S.pad,k=(100+2*p)/r.width;return[(e.clientX-r.left)*k-p,(e.clientY-r.top)*k-p]}
+M.addEventListener("pointerdown",e=>{drag=true;push();M.setPointerCapture(e.pointerId);M.style.cursor="grabbing";move(e)});
+M.addEventListener("pointermove",e=>{if(drag)move(e)});
+M.addEventListener("pointerup",()=>{drag=false;M.style.cursor="grab"});
+function move(e){const[x,y]=pt(e);if(S.sym!=="yes")S.sx=Math.round(Math.max(0,Math.min(100,x))*2)/2;S.sy=Math.round(Math.max(0,Math.min(100,y))*2)/2;sync();draw()}
+const msg=document.getElementById("msg");
+async function copy(t,ok){try{await navigator.clipboard.writeText(t);msg.textContent=ok}catch(e){msg.textContent="Your browser blocked copying. Select the text in Paste settings and copy it there.";document.getElementById("paste").value=t}}
+document.getElementById("copyJ").onclick=()=>copy("trees icon settings: "+JSON.stringify(S),"Settings copied. Paste them to Claude.");
+document.getElementById("copyS").onclick=()=>copy(svg(256,"x"),"SVG copied.");
+document.getElementById("undo").onclick=()=>{const h=hist.pop();if(h){S=JSON.parse(h);sync();draw();msg.textContent="Undone."}else msg.textContent="Nothing to undo."};
+document.getElementById("reset").onclick=()=>{push();S={...BASE,...PRE[document.getElementById("preset").value]};sync();draw();msg.textContent="Reset."};
+document.getElementById("preset").onchange=e=>{push();S={...BASE,...PRE[e.target.value]};sync();draw()};
+document.getElementById("load").onclick=()=>{try{const t=document.getElementById("paste").value;const j=JSON.parse(t.slice(t.indexOf("{")));push();S={...BASE,...j};sync();draw();msg.textContent="Loaded."}catch(e){msg.textContent="That isn't valid settings text."}};
+sync();draw();
+})();
+</script>
+</body>
+</html>
