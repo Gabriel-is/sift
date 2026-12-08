@@ -1,0 +1,38 @@
+name: CI
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - run: cargo test
+      - run: cargo clippy -- -D clippy::correctness
+
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test
+      - run: cargo build --release
+      - run: scripts/fetch-libmpv.ps1 -Dest dist/sift
+        shell: pwsh
+      - name: Package
+        shell: pwsh
+        run: |
+          Copy-Item target/release/sift.exe dist/sift/
+          Copy-Item docs/TESTING.md "dist/sift/READ ME FIRST.md"
+          Move-Item dist/sift/LICENSE.LGPL dist/sift/libmpv-LICENSE.LGPL.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sift-windows-x64
+          path: dist/sift

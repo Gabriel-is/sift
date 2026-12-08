@@ -1,0 +1,42 @@
+//! sift: a file explorer with Scrub-style video previews (hover to play,
+//! Shift+wheel to skim, Shift+right-click for info) and an Apple-like view
+//! of what's using your disk space.
+
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+// Some helpers (mpv events, drive flags, scan fields) are kept for features
+// that are planned but not wired up yet.
+#![allow(dead_code)]
+
+mod app;
+mod browser;
+mod entries;
+mod feedback;
+mod fileops;
+mod gl_procs;
+mod icons;
+mod mpv;
+mod preview;
+mod settings;
+mod shell;
+mod space;
+mod surface;
+mod tab;
+mod theme;
+mod thumbs;
+
+use std::path::PathBuf;
+
+fn main() -> eframe::Result<()> {
+    // `sift <folder>` opens that folder; a file opens its folder with it selected.
+    let start = std::env::args_os().nth(1).map(PathBuf::from).and_then(|p| {
+        let p = std::fs::canonicalize(&p).unwrap_or(p);
+        if p.is_dir() { Some(p) } else { p.parent().map(|d| d.to_path_buf()) }
+    });
+    let icon = eframe::icon_data::from_png_bytes(include_bytes!("../assets/sift.png")).ok();
+    let mut viewport = eframe::egui::ViewportBuilder::default().with_title("sift").with_inner_size([1320.0, 840.0]).with_min_inner_size([720.0, 420.0]).with_drag_and_drop(true);
+    if let Some(i) = icon {
+        viewport = viewport.with_icon(i);
+    }
+    let options = eframe::NativeOptions { viewport, renderer: eframe::Renderer::Glow, vsync: true, ..Default::default() };
+    eframe::run_native("sift", options, Box::new(move |cc| Ok(Box::new(app::App::new(cc, start)))))
+}

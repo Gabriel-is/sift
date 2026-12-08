@@ -1,0 +1,166 @@
+//! "Get space back": cleanup suggestions from a scan, biggest first.
+//! The same ideas as the Glass Widget's reclaim plan, made general.
+
+use std::path::PathBuf;
+
+use super::scan::{Analysis, REENCODE_SAVE};
+
+#[derive(Clone, Debug)]
+pub struct Tip {
+    pub id: &'static str,
+    pub title: String,
+    pub bytes: u64,
+    /// The size is a guess (re-encodes).
+    pub estimate: bool,
+    pub detail: String,
+    pub how: String,
+    /// Items to review: (path, bytes, note). Paths can be recycled from the list.
+    pub items: Vec<(PathBuf, u64, String)>,
+    /// The items are safe to recycle as a group (rebuildable junk).
+    pub bulk_ok: bool,
+}
+
+fn plural(n: u64, one: &str, many: &str) -> String {
+    format!("{n} {}", if n == 1 { one } else { many })
+}
+
+pub fn plan(a: &Analysis, recycle_bin: Option<(u64, usize)>) -> Vec<Tip> {
+    let mut tips = Vec::new();
+    let of_kind = |k: &str| a.junk.iter().filter(|j| j.kind == k && j.reason != "Recycle Bin").collect::<Vec<_>>();
+
+    let build = of_kind("build");
+    if !build.is_empty() {
+        tips.push(Tip {
+            id: "build",
+            title: "Build junk in code projects".into(),
+            bytes: build.iter().map(|j| j.bytes).sum(),
+            estimate: false,
+            detail: format!("{} such as node_modules, target, .venv and framework caches. They rebuild on the next install or build.", plural(build.len() as u64, "folder", "folders")),
+            how: "Safe to recycle for any project you're not working on right now. npm install or cargo build brings them back.".into(),
+            items: build.iter().map(|j| (j.path.clone(), j.bytes, j.reason.to_string())).collect(),
+            bulk_ok: true,
+        });
+    }
+
+    let cache = of_kind("cache");
+    if !cache.is_empty() {
+        tips.push(Tip {
+            id: "cache",
+            title: "App caches and temporary files".into(),
+            bytes: cache.iter().map(|j| j.bytes).sum(),
+            estimate: false,
+            detail: format!("{} of browser, GPU shader and app caches, and temp folders.", plural(cache.len() as u64, "folder", "folders")),
+            how: "Close the app first. Apps rebuild their caches, so the space slowly comes back as you use them.".into(),
+            items: cache.iter().map(|j| (j.path.clone(), j.bytes, j.reason.to_string())).collect(),
+            bulk_ok: false,
+        });
+    }
+
+    let marked = of_kind("marked");
+    if !marked.is_empty() {
+        tips.push(Tip {
+            id: "marked",
+            title: "Folders already marked as junk".into(),
+            bytes: marked.iter().map(|j| j.bytes).sum(),
+            estimate: false,
+            detail: format!("{} named like \"_junk\", \"_quarantine\" or \"_reencode originals\".", plural(marked.len() as u64, "folder", "folders")),
+            how: "Look them over, then recycle.".into(),
+            items: marked.iter().map(|j| (j.path.clone(), j.bytes, j.reason.to_string())).collect(),
+            bulk_ok: false,
+        });
+    }
+
+    let dupe_bytes: u64 = a.dupes.iter().map(|d| d.size * (d.paths.len() as u64 - 1)).sum();
+    if dupe_bytes > 0 {
+        let mut items = Vec::new();
+        for d in &a.dupes {
+            for p in &d.paths {
+                items.push((p.clone(), d.size, format!("{} copies", d.paths.len())));
+            }
+        }
+        tips.push(Tip {
+            id: "dupes",
+            title: "Likely duplicates".into(),
+            bytes: dupe_bytes,
+            estimate: false,
+            detail: format!("{} that exist more than once with the same name and size.", plural(a.dupes.len() as u64, "big file", "big files")),
+            how: "Hover a copy to preview it, keep the one in the right place, recycle the others.".into(),
+            items,
+            bulk_ok: false,
+        });
+    }
+
+    if a.downloads_old.1 > 0 {
+        tips.push(Tip {
+            id: "downloads",
+            title: "Old installers and archives in Downloads".into(),
+            bytes: a.downloads_old.1,
+            estimate: false,
+            detail: format!("{} (setup files, zips, ISOs) older than 30 days.", plural(a.downloads_old.0, "file", "files")),
+            how: "Installers you already ran are safe to recycle.".into(),
+            items: a.downloads_top.iter().map(|(b, p)| (p.clone(), *b, String::new())).collect(),
+            bulk_ok: false,
+        });
+    }
+
+    if a.reencode.1 > 0 {
+        tips.push(Tip {
+            id: "reencode",
+            title: "Big videos not yet in HEVC".into(),
+            bytes: (a.reencode.1 as f64 * REENCODE_SAVE) as u64,
+            estimate: true,
+            detail: format!(
+                "{} that look like H.264 by their names ({} in all). Re-encoding gives back roughly {}%.",
+                plural(a.reencode.0, "video", "videos"),
+                crate::entries::human_size(a.reencode.1),
+                (REENCODE_SAVE * 100.0) as u32
+            ),
+            how: "Re-encode the ones worth keeping to HEVC (HandBrake or ffmpeg), check them, then recycle the originals. Skip low-bitrate files.".into(),
+            items: a.reencode_dirs.iter().map(|(p, n, b)| (p.clone(), *b, plural(*n, "video", "videos"))).collect(),
+            bulk_ok: false,
+        });
+    }
+
+    if let Some((bytes, n)) = recycle_bin.filter(|r| r.0 > 0) {
+        tips.push(Tip {
+            id: "recycle",
+            title: "Recycle Bin".into(),
+            bytes,
+            estimate: false,
+            detail: format!("{} already deleted, still taking space.", plural(n as u64, "item", "items")),
+            how: "Empty it when you're sure you won't need anything back.".into(),
+            items: Vec::new(),
+            bulk_ok: false,
+        });
+    }
+
+    tips.sort_by(|a, b| b.bytes.cmp(&a.bytes));
+    tips
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::space::scan::{Dupe, Junk};
+
+    #[test]
+    fn plan_sorts_and_counts() {
+        let mut a = Analysis::default();
+        a.junk.push(Junk { path: "p/node_modules".into(), kind: "build", reason: "npm", bytes: 500, files: 9 });
+        a.junk.push(Junk { path: "p/_junk".into(), kind: "marked", reason: "marked", bytes: 50, files: 1 });
+        a.dupes.push(Dupe { name: "a.mkv".into(), size: 1000, paths: vec!["x/a.mkv".into(), "y/a.mkv".into(), "z/a.mkv".into()] });
+        a.reencode = (2, 10_000);
+        let t = plan(&a, Some((70, 3)));
+        let ids: Vec<_> = t.iter().map(|t| t.id).collect();
+        assert_eq!(ids, ["reencode", "dupes", "build", "recycle", "marked"]);
+        assert_eq!(t[1].bytes, 2000, "two of three copies come back");
+        assert_eq!(t[1].items.len(), 3);
+        assert!(t[0].estimate && t[0].bytes == 4500);
+        assert!(t[2].bulk_ok);
+    }
+
+    #[test]
+    fn empty_scan_has_no_tips() {
+        assert!(plan(&Analysis::default(), Some((0, 0))).is_empty());
+    }
+}

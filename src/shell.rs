@@ -1,0 +1,664 @@
+//! The operating system's own file features: opening files, the real
+//! right-click menu (with every shell extension installed), Properties,
+//! "Open with", the clipboard Explorer uses, and Explorer's thumbnails.
+//!
+//! On Windows these go through the Win32 shell. Elsewhere they fall back to
+//! xdg-open and friends, or report that they aren't available.
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use anyhow::{anyhow, Result};
+
+/// What happened in a native right-click menu.
+#[derive(Debug, PartialEq, Eq)]
+pub enum MenuOutcome {
+    /// The shell ran the command itself (open, cut, share, 7-Zip, ...).
+    Done(String),
+    /// The user picked Rename: sift renames in place.
+    Rename,
+    /// The user picked Delete: sift recycles (so Undo works).
+    Delete,
+    Cancelled,
+    /// No native menu here; show sift's own.
+    Unsupported,
+}
+
+/// Open with the default app (like double-clicking in Explorer).
+pub fn open(path: &Path) -> Result<()> {
+    #[cfg(windows)]
+    {
+        win::shell_execute("open", path, None)
+    }
+    #[cfg(not(windows))]
+    {
+        let opener = if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
+        Command::new(opener).arg(path).spawn()?;
+        Ok(())
+    }
+}
+
+/// Open the folder in the system file manager with the item selected.
+pub fn reveal_in_system(path: &Path) -> Result<()> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        Command::new("explorer.exe").raw_arg(format!("/select,\"{}\"", path.display())).spawn()?;
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        let dir = if path.is_dir() { path } else { path.parent().unwrap_or(path) };
+        open(dir)
+    }
+}
+
+/// A terminal window in `dir`.
+pub fn open_terminal(dir: &Path) -> Result<()> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NEW_CONSOLE: u32 = 0x10;
+        if Command::new("wt.exe").arg("-d").arg(dir).spawn().is_ok() {
+            return Ok(());
+        }
+        Command::new("cmd.exe").arg("/K").current_dir(dir).creation_flags(CREATE_NEW_CONSOLE).spawn()?;
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        for (prog, args) in [
+            ("x-terminal-emulator", vec![]),
+            ("gnome-terminal", vec!["--working-directory".to_string(), dir.display().to_string()]),
+            ("konsole", vec!["--workdir".to_string(), dir.display().to_string()]),
+            ("xterm", vec![]),
+        ] {
+            if Command::new(prog).args(&args).current_dir(dir).spawn().is_ok() {
+                return Ok(());
+            }
+        }
+        Err(anyhow!("no terminal found"))
+    }
+}
+
+/// scrub, if it's installed: plays the file with seek-bar previews.
+pub fn scrub_exe() -> Option<PathBuf> {
+    if cfg!(windows) {
+        let mut c = Vec::new();
+        if let Some(l) = std::env::var_os("LOCALAPPDATA") {
+            c.push(PathBuf::from(l).join("Programs").join("scrub").join("scrub.exe"));
+        }
+        if let Some(pf) = std::env::var_os("ProgramFiles") {
+            c.push(PathBuf::from(pf).join("scrub").join("scrub.exe"));
+        }
+        c.into_iter().find(|p| p.exists())
+    } else {
+        std::env::var_os("PATH").and_then(|paths| std::env::split_paths(&paths).map(|d| d.join("scrub")).find(|p| p.exists()))
+    }
+}
+
+pub fn open_in_scrub(path: &Path) -> Result<()> {
+    let exe = scrub_exe().ok_or_else(|| anyhow!("scrub isn't installed"))?;
+    Command::new(exe).arg(path).spawn()?;
+    Ok(())
+}
+
+pub fn open_recycle_bin() -> Result<()> {
+    #[cfg(windows)]
+    {
+        Command::new("explorer.exe").arg("shell:RecycleBinFolder").spawn()?;
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        let p = dirs::data_dir().ok_or_else(|| anyhow!("no data dir"))?.join("Trash").join("files");
+        open(&p)
+    }
+}
+
+/// Where the trash's files are, if sift can browse it directly (Linux).
+pub fn trash_folder() -> Option<PathBuf> {
+    if cfg!(windows) {
+        None
+    } else {
+        dirs::data_dir().map(|d| d.join("Trash").join("files")).filter(|p| p.is_dir())
+    }
+}
+
+/// The "Open with" chooser. Windows only.
+pub fn open_with(hwnd: isize, path: &Path) -> Result<()> {
+    #[cfg(windows)]
+    {
+        win::open_with(hwnd, path)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (hwnd, path);
+        Err(anyhow!("not available here"))
+    }
+}
+
+/// The Properties dialog for one or more items (the shell's own on Windows).
+pub fn properties(hwnd: isize, paths: &[PathBuf]) -> Result<()> {
+    #[cfg(windows)]
+    {
+        win::invoke_verb(hwnd, paths, "properties")
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (hwnd, paths);
+        Err(anyhow!("not available here"))
+    }
+}
+
+/// The shell's right-click menu for these items (all in one folder) at the
+/// mouse. `extended` adds the Shift+right-click extras.
+pub fn context_menu(hwnd: isize, paths: &[PathBuf], extended: bool) -> MenuOutcome {
+    #[cfg(windows)]
+    {
+        win::context_menu(hwnd, paths, None, extended)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (hwnd, paths, extended);
+        MenuOutcome::Unsupported
+    }
+}
+
+/// The menu for a folder's empty space (New ›, Paste, Properties...).
+pub fn background_menu(hwnd: isize, dir: &Path, extended: bool) -> MenuOutcome {
+    #[cfg(windows)]
+    {
+        win::context_menu(hwnd, &[], Some(dir), extended)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (hwnd, dir, extended);
+        MenuOutcome::Unsupported
+    }
+}
+
+/// Put files on the system clipboard the way Explorer does, so they paste
+/// into Explorer, mail, chat apps...
+pub fn clipboard_set(hwnd: isize, paths: &[PathBuf], cut: bool) -> bool {
+    #[cfg(windows)]
+    {
+        win::clipboard_set(hwnd, paths, cut).is_ok()
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (hwnd, paths, cut);
+        false
+    }
+}
+
+/// Files on the system clipboard and whether they were cut.
+pub fn clipboard_get(hwnd: isize) -> Option<(Vec<PathBuf>, bool)> {
+    #[cfg(windows)]
+    {
+        win::clipboard_get(hwnd)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = hwnd;
+        None
+    }
+}
+
+/// Explorer's own picture for a file (a real thumbnail when there is one,
+/// else its icon), as RGBA, premultiplied when `.3` is true. Windows only.
+pub fn thumbnail(path: &Path, px: u32) -> Option<(u32, u32, Vec<u8>, bool)> {
+    #[cfg(windows)]
+    {
+        win::thumbnail(path, px)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (path, px);
+        None
+    }
+}
+
+/// A video's length from the shell's property store (no decoding). Windows only.
+pub fn media_duration(path: &Path) -> Option<f64> {
+    #[cfg(windows)]
+    {
+        win::media_duration(path)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        None
+    }
+}
+
+/// Make COM usable on this thread (shell thumbnails need an STA). Harmless elsewhere.
+pub fn init_thread() {
+    #[cfg(windows)]
+    win::init_thread();
+}
+
+#[derive(Clone, Debug)]
+pub struct Drive {
+    pub mount: PathBuf,
+    pub label: String,
+    pub total: u64,
+    pub free: u64,
+    pub removable: bool,
+}
+
+/// Drives worth showing: fixed and removable disks with a size; on Linux
+/// only real mounts (not /boot, snaps or system bind mounts).
+pub fn drives() -> Vec<Drive> {
+    let disks = sysinfo::Disks::new_with_refreshed_list();
+    let mut v: Vec<Drive> = disks
+        .list()
+        .iter()
+        .filter(|d| d.total_space() > 0)
+        .filter(|d| {
+            let m = d.mount_point().to_string_lossy();
+            cfg!(windows) || m == "/" || m.starts_with("/home") || m.starts_with("/media") || m.starts_with("/mnt") || m.starts_with("/run/media")
+        })
+        .map(|d| {
+            let m = d.mount_point().to_path_buf();
+            let name = d.name().to_string_lossy().into_owned();
+            let ms = m.to_string_lossy().trim_end_matches('\\').to_string();
+            let label = if cfg!(windows) {
+                if name.is_empty() { format!("Local Disk ({ms})") } else { format!("{name} ({ms})") }
+            } else if ms == "/" {
+                "Computer".to_string()
+            } else {
+                m.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or(ms)
+            };
+            Drive { mount: m, label, total: d.total_space(), free: d.available_space(), removable: d.is_removable() }
+        })
+        .collect();
+    v.sort_by(|a, b| a.mount.cmp(&b.mount));
+    v.dedup_by(|a, b| a.mount == b.mount);
+    v
+}
+
+#[cfg(windows)]
+mod win {
+    use std::cell::RefCell;
+    use std::path::{Path, PathBuf};
+
+    use anyhow::{anyhow, bail, Result};
+    use windows::core::{Interface, HSTRING, PCSTR, PCWSTR, PSTR};
+    use windows::Win32::Foundation::{HANDLE, HGLOBAL, HWND, LPARAM, LRESULT, POINT, SIZE, WPARAM};
+    use windows::Win32::Graphics::Gdi::{
+        CreateCompatibleDC, DeleteDC, DeleteObject, GetDIBits, GetObjectW, BITMAP, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HBITMAP, HGDIOBJ,
+    };
+    use windows::Win32::System::Com::{CoInitializeEx, CoTaskMemFree, COINIT_APARTMENTTHREADED};
+    use windows::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard, RegisterClipboardFormatW, SetClipboardData};
+    use windows::Win32::Foundation::GlobalFree;
+    /// SEE_MASK_UNICODE; not exported under this name by the windows crate.
+    const CMIC_MASK_UNICODE: u32 = 0x0000_4000;
+    use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
+    use windows::Win32::System::Ole::CF_HDROP;
+    use windows::Win32::UI::Shell::Common::ITEMIDLIST;
+    use windows::Win32::UI::Shell::{
+        DefSubclassProc, DragQueryFileW, ILFindLastID, IContextMenu, IContextMenu2, IContextMenu3, IShellFolder, IShellItemImageFactory, RemoveWindowSubclass,
+        SHBindToParent, SHCreateItemFromParsingName, SHGetDesktopFolder, SHOpenWithDialog, SHParseDisplayName, SetWindowSubclass, ShellExecuteW, CMF_CANRENAME,
+        CMF_EXTENDEDVERBS, CMF_NORMAL, CMIC_MASK_PTINVOKE, CMINVOKECOMMANDINFO, CMINVOKECOMMANDINFOEX, DROPFILES, GCS_VERBW, HDROP,
+        OAIF_ALLOW_REGISTRATION, OAIF_EXEC, OAIF_REGISTER_EXT, OPENASINFO, SIIGBF_BIGGERSIZEOK, SIIGBF_RESIZETOFIT,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreatePopupMenu, DestroyMenu, GetCursorPos, SetForegroundWindow, TrackPopupMenuEx, SW_SHOWNORMAL, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_DRAWITEM,
+        WM_INITMENUPOPUP, WM_MEASUREITEM, WM_MENUCHAR,
+    };
+
+    use super::MenuOutcome;
+
+    pub fn init_thread() {
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        }
+    }
+
+    fn hwnd_of(h: isize) -> HWND {
+        HWND(h as *mut _)
+    }
+
+    pub fn shell_execute(verb: &str, path: &Path, params: Option<&str>) -> Result<()> {
+        let v = HSTRING::from(verb);
+        let f = HSTRING::from(path.as_os_str());
+        let p = params.map(HSTRING::from);
+        let dir = path.parent().map(|d| HSTRING::from(d.as_os_str()));
+        let r = unsafe {
+            ShellExecuteW(
+                None,
+                &v,
+                &f,
+                p.as_ref().map(|p| PCWSTR(p.as_ptr())).unwrap_or(PCWSTR::null()),
+                dir.as_ref().map(|d| PCWSTR(d.as_ptr())).unwrap_or(PCWSTR::null()),
+                SW_SHOWNORMAL,
+            )
+        };
+        // ShellExecute reports success with a value above 32.
+        if r.0 as isize > 32 {
+            Ok(())
+        } else {
+            Err(anyhow!("Windows couldn't open {} (error {})", path.display(), r.0 as isize))
+        }
+    }
+
+    pub fn open_with(hwnd: isize, path: &Path) -> Result<()> {
+        let f = HSTRING::from(path.as_os_str());
+        let info = OPENASINFO { pcszFile: PCWSTR(f.as_ptr()), pcszClass: PCWSTR::null(), oaifInFlags: OAIF_ALLOW_REGISTRATION | OAIF_REGISTER_EXT | OAIF_EXEC };
+        unsafe { SHOpenWithDialog(Some(hwnd_of(hwnd)), &info)? };
+        Ok(())
+    }
+
+    /// Absolute PIDLs for paths; freed on drop.
+    struct Pidls(Vec<*mut ITEMIDLIST>);
+    impl Drop for Pidls {
+        fn drop(&mut self) {
+            for p in &self.0 {
+                unsafe { CoTaskMemFree(Some(*p as *const _)) };
+            }
+        }
+    }
+
+    fn pidls(paths: &[PathBuf]) -> Result<Pidls> {
+        let mut out = Pidls(Vec::new());
+        for p in paths {
+            let mut pidl: *mut ITEMIDLIST = std::ptr::null_mut();
+            unsafe { SHParseDisplayName(&HSTRING::from(p.as_os_str()), None, &mut pidl, 0, None)? };
+            out.0.push(pidl);
+        }
+        Ok(out)
+    }
+
+    /// The IContextMenu for some items in one folder, or for a folder's background.
+    fn menu_for(hwnd: HWND, paths: &[PathBuf], background: Option<&Path>) -> Result<(IContextMenu, Pidls)> {
+        unsafe {
+            if let Some(dir) = background {
+                let ids = pidls(&[dir.to_path_buf()])?;
+                let desktop = SHGetDesktopFolder()?;
+                let folder: IShellFolder = desktop.BindToObject(ids.0[0], None)?;
+                let cm: IContextMenu = folder.CreateViewObject(hwnd)?;
+                return Ok((cm, ids));
+            }
+            if paths.is_empty() {
+                bail!("nothing selected");
+            }
+            let ids = pidls(paths)?;
+            let folder: IShellFolder = SHBindToParent(ids.0[0], None)?;
+            let children: Vec<*const ITEMIDLIST> = ids.0.iter().map(|p| ILFindLastID(*p) as *const _).collect();
+            let cm: IContextMenu = folder.GetUIObjectOf(hwnd, &children, None)?;
+            Ok((cm, ids))
+        }
+    }
+
+    thread_local! {
+        /// The menu being shown, so its submenus ("Open with", "Send to",
+        /// "New") can fill themselves in while TrackPopupMenu runs.
+        static ACTIVE: RefCell<Option<(Option<IContextMenu3>, Option<IContextMenu2>)>> = const { RefCell::new(None) };
+    }
+
+    unsafe extern "system" fn subclass(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM, _id: usize, _data: usize) -> LRESULT {
+        if matches!(msg, WM_INITMENUPOPUP | WM_DRAWITEM | WM_MEASUREITEM | WM_MENUCHAR) {
+            let handled = ACTIVE.with(|a| {
+                let a = a.borrow();
+                let Some((cm3, cm2)) = a.as_ref() else { return None };
+                if let Some(cm3) = cm3 {
+                    let mut res = LRESULT(0);
+                    if unsafe { cm3.HandleMenuMsg2(msg, wp, lp, Some(&mut res)) }.is_ok() {
+                        return Some(res);
+                    }
+                } else if let Some(cm2) = cm2 {
+                    if unsafe { cm2.HandleMenuMsg(msg, wp, lp) }.is_ok() {
+                        return Some(LRESULT(0));
+                    }
+                }
+                None
+            });
+            if let Some(r) = handled {
+                return r;
+            }
+        }
+        unsafe { DefSubclassProc(hwnd, msg, wp, lp) }
+    }
+
+    fn verb_of(cm: &IContextMenu, id: u32) -> String {
+        let mut buf = [0u16; 256];
+        let ok = unsafe { cm.GetCommandString(id as usize, GCS_VERBW, None, PSTR(buf.as_mut_ptr() as *mut u8), buf.len() as u32) }.is_ok();
+        if !ok {
+            return String::new();
+        }
+        let n = buf.iter().position(|c| *c == 0).unwrap_or(0);
+        String::from_utf16_lossy(&buf[..n])
+    }
+
+    pub fn context_menu(hwnd: isize, paths: &[PathBuf], background: Option<&Path>, extended: bool) -> MenuOutcome {
+        let hwnd = hwnd_of(hwnd);
+        let Ok((cm, _ids)) = menu_for(hwnd, paths, background) else { return MenuOutcome::Unsupported };
+        unsafe {
+            let Ok(menu) = CreatePopupMenu() else { return MenuOutcome::Unsupported };
+            let mut flags = CMF_NORMAL | CMF_CANRENAME;
+            if extended {
+                flags |= CMF_EXTENDEDVERBS;
+            }
+            const FIRST: u32 = 1;
+            if cm.QueryContextMenu(menu, 0, FIRST, 0x7FFF, flags).is_err() {
+                let _ = DestroyMenu(menu);
+                return MenuOutcome::Unsupported;
+            }
+            ACTIVE.with(|a| *a.borrow_mut() = Some((cm.cast::<IContextMenu3>().ok(), cm.cast::<IContextMenu2>().ok())));
+            let subclassed = SetWindowSubclass(hwnd, Some(subclass), 0x51F7, 0).as_bool();
+            let mut pt = POINT::default();
+            let _ = GetCursorPos(&mut pt);
+            let _ = SetForegroundWindow(hwnd);
+            let cmd = TrackPopupMenuEx(menu, (TPM_RETURNCMD | TPM_RIGHTBUTTON).0, pt.x, pt.y, hwnd, None).0 as u32;
+            if subclassed {
+                let _ = RemoveWindowSubclass(hwnd, Some(subclass), 0x51F7);
+            }
+            ACTIVE.with(|a| *a.borrow_mut() = None);
+            let out = if cmd >= FIRST {
+                let id = cmd - FIRST;
+                let verb = verb_of(&cm, id);
+                match verb.as_str() {
+                    "rename" => MenuOutcome::Rename,
+                    "delete" => MenuOutcome::Delete,
+                    _ => {
+                        let info = CMINVOKECOMMANDINFOEX {
+                            cbSize: std::mem::size_of::<CMINVOKECOMMANDINFOEX>() as u32,
+                            fMask: CMIC_MASK_UNICODE | CMIC_MASK_PTINVOKE,
+                            hwnd,
+                            // MAKEINTRESOURCE: the command's offset, passed as a pointer value.
+                            lpVerb: PCSTR(id as usize as *const u8),
+                            lpVerbW: PCWSTR(id as usize as *const u16),
+                            nShow: SW_SHOWNORMAL.0,
+                            ptInvoke: pt,
+                            ..Default::default()
+                        };
+                        let _ = cm.InvokeCommand(&info as *const _ as *const CMINVOKECOMMANDINFO);
+                        MenuOutcome::Done(verb)
+                    }
+                }
+            } else {
+                MenuOutcome::Cancelled
+            };
+            let _ = DestroyMenu(menu);
+            out
+        }
+    }
+
+    pub fn invoke_verb(hwnd: isize, paths: &[PathBuf], verb: &str) -> Result<()> {
+        let hwnd = hwnd_of(hwnd);
+        let (cm, _ids) = menu_for(hwnd, paths, None)?;
+        unsafe {
+            let menu = CreatePopupMenu()?;
+            let _ = cm.QueryContextMenu(menu, 0, 1, 0x7FFF, CMF_NORMAL);
+            let v = std::ffi::CString::new(verb).unwrap();
+            let w = HSTRING::from(verb);
+            let info = CMINVOKECOMMANDINFOEX {
+                cbSize: std::mem::size_of::<CMINVOKECOMMANDINFOEX>() as u32,
+                fMask: CMIC_MASK_UNICODE,
+                hwnd,
+                lpVerb: PCSTR(v.as_ptr() as *const u8),
+                lpVerbW: PCWSTR(w.as_ptr()),
+                nShow: SW_SHOWNORMAL.0,
+                ..Default::default()
+            };
+            let r = cm.InvokeCommand(&info as *const _ as *const CMINVOKECOMMANDINFO);
+            let _ = DestroyMenu(menu);
+            r?;
+        }
+        Ok(())
+    }
+
+    fn drop_effect_format() -> u32 {
+        unsafe { RegisterClipboardFormatW(&HSTRING::from("Preferred DropEffect")) }
+    }
+
+    unsafe fn global_with(bytes: &[u8]) -> Result<HGLOBAL> {
+        let h = GlobalAlloc(GMEM_MOVEABLE, bytes.len())?;
+        let p = GlobalLock(h) as *mut u8;
+        if p.is_null() {
+            let _ = GlobalFree(Some(h));
+            bail!("GlobalLock failed");
+        }
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), p, bytes.len());
+        let _ = GlobalUnlock(h);
+        Ok(h)
+    }
+
+    pub fn clipboard_set(hwnd: isize, paths: &[PathBuf], cut: bool) -> Result<()> {
+        // DROPFILES header, then the paths as UTF-16, each NUL-terminated,
+        // with one more NUL at the end.
+        let header = DROPFILES { pFiles: std::mem::size_of::<DROPFILES>() as u32, fWide: true.into(), ..Default::default() };
+        let mut bytes = unsafe { std::slice::from_raw_parts(&header as *const _ as *const u8, std::mem::size_of::<DROPFILES>()) }.to_vec();
+        for p in paths {
+            for u in p.as_os_str().encode_wide_compat() {
+                bytes.extend_from_slice(&u.to_le_bytes());
+            }
+            bytes.extend_from_slice(&[0, 0]);
+        }
+        bytes.extend_from_slice(&[0, 0]);
+        // Explorer's convention: 5 (copy | link) for copy, 2 for move.
+        let effect: u32 = if cut { 2 } else { 5 };
+        unsafe {
+            OpenClipboard(Some(hwnd_of(hwnd)))?;
+            let r = (|| -> Result<()> {
+                EmptyClipboard()?;
+                let h = global_with(&bytes)?;
+                SetClipboardData(CF_HDROP.0 as u32, Some(HANDLE(h.0)))?;
+                let h2 = global_with(&effect.to_le_bytes())?;
+                SetClipboardData(drop_effect_format(), Some(HANDLE(h2.0)))?;
+                Ok(())
+            })();
+            let _ = CloseClipboard();
+            r
+        }
+    }
+
+    trait EncodeWide {
+        fn encode_wide_compat(&self) -> Vec<u16>;
+    }
+    impl EncodeWide for std::ffi::OsStr {
+        fn encode_wide_compat(&self) -> Vec<u16> {
+            use std::os::windows::ffi::OsStrExt;
+            self.encode_wide().collect()
+        }
+    }
+
+    pub fn clipboard_get(hwnd: isize) -> Option<(Vec<PathBuf>, bool)> {
+        unsafe {
+            if IsClipboardFormatAvailable(CF_HDROP.0 as u32).is_err() {
+                return None;
+            }
+            OpenClipboard(Some(hwnd_of(hwnd))).ok()?;
+            let out = (|| {
+                let h = GetClipboardData(CF_HDROP.0 as u32).ok()?;
+                let drop = HDROP(h.0);
+                let n = DragQueryFileW(drop, u32::MAX, None);
+                let mut paths = Vec::new();
+                for i in 0..n {
+                    let len = DragQueryFileW(drop, i, None) as usize;
+                    let mut buf = vec![0u16; len + 1];
+                    DragQueryFileW(drop, i, Some(&mut buf));
+                    paths.push(PathBuf::from(String::from_utf16_lossy(&buf[..len])));
+                }
+                let mut cut = false;
+                if let Ok(h) = GetClipboardData(drop_effect_format()) {
+                    let g = HGLOBAL(h.0);
+                    let p = GlobalLock(g) as *const u32;
+                    if !p.is_null() {
+                        cut = *p & 2 != 0;
+                        let _ = GlobalUnlock(g);
+                    }
+                }
+                Some((paths, cut))
+            })();
+            let _ = CloseClipboard();
+            out
+        }
+    }
+
+    pub fn thumbnail(path: &Path, px: u32) -> Option<(u32, u32, Vec<u8>, bool)> {
+        unsafe {
+            let f: IShellItemImageFactory = SHCreateItemFromParsingName(&HSTRING::from(path.as_os_str()), None).ok()?;
+            let hbmp: HBITMAP = f.GetImage(SIZE { cx: px as i32, cy: px as i32 }, SIIGBF_RESIZETOFIT | SIIGBF_BIGGERSIZEOK).ok()?;
+            let out = bitmap_rgba(hbmp);
+            let _ = DeleteObject(HGDIOBJ(hbmp.0));
+            out
+        }
+    }
+
+    unsafe fn bitmap_rgba(hbmp: HBITMAP) -> Option<(u32, u32, Vec<u8>, bool)> {
+        let mut bm = BITMAP::default();
+        if GetObjectW(HGDIOBJ(hbmp.0), std::mem::size_of::<BITMAP>() as i32, Some(&mut bm as *mut _ as *mut _)) == 0 {
+            return None;
+        }
+        let (w, h) = (bm.bmWidth, bm.bmHeight.abs());
+        if w <= 0 || h <= 0 {
+            return None;
+        }
+        let mut info = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: w,
+                biHeight: -h, // top-down rows
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut buf = vec![0u8; (w * h * 4) as usize];
+        let dc = CreateCompatibleDC(None);
+        let got = GetDIBits(dc, hbmp, 0, h as u32, Some(buf.as_mut_ptr() as *mut _), &mut info, DIB_RGB_COLORS);
+        let _ = DeleteDC(dc);
+        if got == 0 {
+            return None;
+        }
+        // BGRA → RGBA. Thumbnails often have no alpha at all (every byte 0):
+        // then they're opaque. Icons carry premultiplied alpha.
+        let has_alpha = buf.chunks_exact(4).any(|p| p[3] != 0);
+        for p in buf.chunks_exact_mut(4) {
+            p.swap(0, 2);
+            if !has_alpha {
+                p[3] = 255;
+            }
+        }
+        Some((w as u32, h as u32, buf, has_alpha))
+    }
+
+    pub fn media_duration(path: &Path) -> Option<f64> {
+        use windows::Win32::Storage::EnhancedStorage::PKEY_Media_Duration;
+        use windows::Win32::System::Com::StructuredStorage::PropVariantToUInt64;
+        use windows::Win32::UI::Shell::PropertiesSystem::{IPropertyStore, SHGetPropertyStoreFromParsingName, GPS_DEFAULT};
+        unsafe {
+            let store: IPropertyStore = SHGetPropertyStoreFromParsingName(&HSTRING::from(path.as_os_str()), None, GPS_DEFAULT).ok()?;
+            let v = store.GetValue(&PKEY_Media_Duration).ok()?;
+            let hns = PropVariantToUInt64(&v).ok()?;
+            (hns > 0).then(|| hns as f64 / 10_000_000.0)
+        }
+    }
+
+    #[allow(dead_code)]
+    fn _assert_interface<T: Interface>() {}
+}
