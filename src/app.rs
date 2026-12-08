@@ -1,0 +1,1886 @@
+//! The window: tabs, toolbar, sidebar, the files (or space) view, the
+//! preview pane, the status bar, dialogs, keyboard shortcuts, and every
+//! action those can trigger.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::Arc;
+
+use eframe::egui::{self, vec2, Align, Color32, CornerRadius, Key, Layout, RichText, Sense, Stroke};
+
+use crate::entries::{self, human_size, Entry};
+use crate::fileops::{self, Conflict, OpKind, Progress, Undo};
+use crate::icons::{self, Icon};
+use crate::preview::{MediaInfo, Player};
+use crate::settings::{Settings, ViewMode};
+use crate::shell::{self, Drive, MenuOutcome};
+use crate::space::view::SpaceState;
+use crate::tab::{Location, Tab, TabView};
+use crate::theme::Theme;
+use crate::thumbs::Thumbs;
+
+mod menubar;
+mod tags;
+pub use tags::LabelQuery;
+
+pub enum Action {
+    Open(PathBuf),
+    OpenNewTab(PathBuf),
+    Navigate(Location),
+    ContextMenu { extended: bool },
+    BackgroundMenu { extended: bool },
+    Info(PathBuf),
+    DropOn { target: PathBuf, paths: Vec<PathBuf>, copy: bool },
+    Rename(PathBuf),
+    CommitRename,
+    Recycle(Vec<PathBuf>),
+    DeleteForever(Vec<PathBuf>),
+    Copy,
+    Cut,
+    Paste,
+    Undo,
+    NewFolder,
+    NewTextFile,
+    Properties(Vec<PathBuf>),
+    OpenWith(PathBuf),
+    CopyPath(Vec<PathBuf>),
+    Terminal(PathBuf),
+    Reveal(PathBuf),
+    Pin(PathBuf),
+    Unpin(PathBuf),
+    OpenInScrub(PathBuf),
+    Analyze(PathBuf),
+    SelectAll,
+    /// Open a tab with every file of a kind on the PC (all videos...).
+    Library(entries::Kind),
+    /// Open a Claude session about these files.
+    AskClaude(Vec<PathBuf>),
+    /// Open a tab listing these files (all copies of a duplicate...).
+    ShowFiles { title: String, paths: Vec<PathBuf> },
+    /// A sidebar tag, person or Favourites: list their files.
+    ShowLabel(LabelQuery),
+    /// Open the tag picker for these (at `pos`, else the mouse).
+    TagPicker { paths: Vec<PathBuf>, pos: Option<egui::Pos2> },
+    TagFiles { paths: Vec<PathBuf>, tag: i64 },
+    Untag { paths: Vec<PathBuf>, tag: i64 },
+    Toast(String),
+}
+
+pub enum Confirm {
+    DeleteForever(Vec<PathBuf>),
+    EmptyBin,
+}
+
+pub struct InfoCard {
+    pub entry: Entry,
+    pub pos: egui::Pos2,
+}
+
+pub struct Toast {
+    pub text: String,
+    pub until: f64,
+    pub undo: bool,
+}
+
+pub struct App {
+    pub settings: Settings,
+    pub theme: Theme,
+    pub tabs: Vec<Tab>,
+    pub active: usize,
+    pub thumbs: Thumbs,
+    pub hover: Option<Player>,
+    pub pane_player: Option<Player>,
+    pub mpv_error: Option<String>,
+    /// The video the mouse is resting on this frame, and since when.
+    pub hover_wanted: Option<PathBuf>,
+    pub hover_target: Option<PathBuf>,
+    pub hover_since: f64,
+    pub hover_px: (i32, i32),
+    pub hover_tex: Option<egui::TextureId>,
+    pub pane_px: (i32, i32),
+    pub pane_tex: Option<egui::TextureId>,
+    pub actions: Vec<Action>,
+    pub clip: Option<(Vec<PathBuf>, bool)>,
+    pub jobs: Vec<Arc<Progress>>,
+    pub undo: Vec<Undo>,
+    pub toasts: Vec<Toast>,
+    pub confirm: Option<Confirm>,
+    pub info: Option<InfoCard>,
+    pub media: HashMap<PathBuf, Option<MediaInfo>>,
+    probe_tx: Sender<(PathBuf, Option<MediaInfo>)>,
+    probe_rx: Receiver<(PathBuf, Option<MediaInfo>)>,
+    pub folder_sizes: HashMap<PathBuf, Option<u64>>,
+    size_tx: Sender<(PathBuf, u64)>,
+    size_rx: Receiver<(PathBuf, u64)>,
+    pub drives: Vec<Drive>,
+    drives_at: f64,
+    pub hwnd: isize,
+    pub space: SpaceState,
+    pub address_edit: Option<String>,
+    pub focus_search: bool,
+    /// Updater bookkeeping: when to look again, whether a check ran this run,
+    /// and the last phase shown (so manual results toast once).
+    pub update_next: f64,
+    pub update_checked: bool,
+    pub update_seen: crate::update::Phase,
+    /// A group being renamed: (index, text).
+    pub group_edit: Option<(usize, String)>,
+    /// When to start the search typed so far (search-as-you-type, debounced).
+    pub search_due: Option<f64>,
+    pub image_preview: Option<(PathBuf, Option<egui::TextureHandle>)>,
+    pub text_preview: Option<(PathBuf, String)>,
+    /// Boxed so its address is stable for mpv's repaint callbacks.
+    pub repaint: Box<egui::Context>,
+    settings_dirty: Option<f64>,
+    pub scrub: Option<PathBuf>,
+    pub now: f64,
+    pub grid_cols: usize,
+    pub fallback: Option<(Vec<PathBuf>, egui::Pos2)>,
+    /// Tags, favourites and people shared with scrub (app/tags.rs).
+    pub labels: tags::LabelsUi,
+    pub scroll: (f32, f32),
+    pub feedback: crate::feedback::FeedbackUi,
+    pub help: menubar::HelpWindows,
+    pub img_tx: Sender<(PathBuf, Option<egui::ColorImage>)>,
+    pub img_rx: Receiver<(PathBuf, Option<egui::ColorImage>)>,
+}
+
+impl App {
+    pub fn new(cc: &eframe::CreationContext<'_>, start: Option<PathBuf>) -> App {
+        let settings = Settings::load();
+        let theme = Theme::named(&settings.theme, settings.dark);
+        crate::theme::install_fonts(&cc.egui_ctx);
+        theme.apply(&cc.egui_ctx);
+        egui_extras_install(&cc.egui_ctx);
+        let repaint = Box::new(cc.egui_ctx.clone());
+        let rp = &*repaint as *const egui::Context as *mut std::ffi::c_void;
+
+        // The hover player is made now, while eframe lends its GL loader;
+        // that also records every GL function for the pane's player later.
+        let (mut hover, mut mpv_error) = (None, None);
+        if let Some(gpa) = cc.get_proc_address {
+            let borrowed: crate::gl_procs::BorrowedGetProc = gpa;
+            let ctx_ptr = &borrowed as *const _ as *mut std::ffi::c_void;
+            match unsafe { Player::new(crate::gl_procs::recording_cb, ctx_ptr, rp, true) } {
+                Ok(p) => hover = Some(p),
+                Err(e) => mpv_error = Some(format!("{e:#}")),
+            }
+        } else {
+            mpv_error = Some("sift needs the OpenGL renderer for video previews".into());
+        }
+        let pane_player = if hover.is_some() {
+            unsafe { Player::new(crate::gl_procs::cached_cb, std::ptr::null_mut(), rp, false) }.ok()
+        } else {
+            None
+        };
+
+        let mut tabs: Vec<Tab> = Vec::new();
+        if let Some(p) = start {
+            // A file: open its folder with the file selected.
+            if p.is_dir() {
+                tabs.push(Tab::new(Location::Folder(p)));
+            } else if let Some(dir) = p.parent() {
+                let mut t = Tab::new(Location::Folder(dir.to_path_buf()));
+                t.select_after_load = vec![p.clone()];
+                tabs.push(t);
+            }
+        } else {
+            for p in settings.tabs.iter().filter(|p| p.is_dir()) {
+                tabs.push(Tab::new(Location::Folder(p.clone())));
+            }
+        }
+        if tabs.is_empty() {
+            tabs.push(Tab::new(dirs::home_dir().map(Location::Folder).unwrap_or(Location::Computer)));
+        }
+        for t in &mut tabs {
+            t.reload(&cc.egui_ctx);
+        }
+        let cfg = crate::settings::config_dir();
+        std::thread::spawn(move || crate::space::history::sample_drives(&cfg));
+        let (probe_tx, probe_rx) = channel();
+        let (size_tx, size_rx) = channel();
+        let (img_tx, img_rx) = channel();
+        let mut app = App {
+            thumbs: Thumbs::new(&cc.egui_ctx),
+            theme,
+            settings,
+            tabs,
+            active: 0,
+            hover,
+            pane_player,
+            mpv_error,
+            hover_wanted: None,
+            hover_target: None,
+            hover_since: 0.0,
+            hover_px: (448, 252),
+            hover_tex: None,
+            pane_px: (640, 360),
+            pane_tex: None,
+            actions: Vec::new(),
+            clip: None,
+            jobs: Vec::new(),
+            undo: Vec::new(),
+            toasts: Vec::new(),
+            confirm: None,
+            info: None,
+            media: HashMap::new(),
+            probe_tx,
+            probe_rx,
+            folder_sizes: HashMap::new(),
+            size_tx,
+            size_rx,
+            drives: shell::drives(),
+            drives_at: 0.0,
+            hwnd: 0,
+            space: SpaceState::default(),
+            address_edit: None,
+            focus_search: false,
+            update_next: 5.0,
+            update_checked: false,
+            update_seen: crate::update::Phase::Idle,
+            group_edit: None,
+            search_due: None,
+            image_preview: None,
+            text_preview: None,
+            repaint,
+            settings_dirty: None,
+            scrub: shell::scrub_exe(),
+            now: 0.0,
+            grid_cols: 1,
+            fallback: None,
+            labels: Default::default(),
+            scroll: (0.0, 0.0),
+            feedback: { let mut f = crate::feedback::FeedbackUi::default(); f.open = std::env::var_os("SIFT_OPEN_FEEDBACK").is_some(); f },
+            help: Default::default(),
+            img_tx,
+            img_rx,
+        };
+        // What the last update did (the helper leaves a note).
+        if let Some(o) = crate::update::take_outcome() {
+            app.toast(if o.ok { format!("Updated to sift {}", o.version) } else { format!("The update to {} didn't install. {}", o.version, o.message) });
+        }
+        app
+    }
+
+    pub fn tab(&mut self) -> &mut Tab {
+        &mut self.tabs[self.active]
+    }
+
+    pub fn tab_ref(&self) -> &Tab {
+        &self.tabs[self.active]
+    }
+
+    pub fn save_soon(&mut self) {
+        self.settings_dirty = Some(self.now);
+    }
+
+    pub fn toast(&mut self, text: impl Into<String>) {
+        self.toasts.push(Toast { text: text.into(), until: self.now + 4.0, undo: false });
+    }
+
+    fn toast_undo(&mut self, text: impl Into<String>) {
+        self.toasts.push(Toast { text: text.into(), until: self.now + 6.0, undo: true });
+    }
+
+    /// Media details for the pane and info card, probed once per file.
+    pub fn media_info(&mut self, path: &Path) -> Option<&MediaInfo> {
+        if !self.media.contains_key(path) {
+            self.media.insert(path.to_path_buf(), None);
+            if self.hover.is_some() {
+                let tx = self.probe_tx.clone();
+                let p = path.to_path_buf();
+                let ctx = (*self.repaint).clone();
+                std::thread::spawn(move || {
+                    let info = crate::preview::probe(&p);
+                    let _ = tx.send((p, info));
+                    ctx.request_repaint();
+                });
+            }
+        }
+        self.media.get(path).and_then(|m| m.as_ref())
+    }
+
+    /// A folder's total size, worked out once in the background.
+    pub fn folder_size(&mut self, path: &Path) -> Option<u64> {
+        if !self.folder_sizes.contains_key(path) {
+            self.folder_sizes.insert(path.to_path_buf(), None);
+            let tx = self.size_tx.clone();
+            let p = path.to_path_buf();
+            let ctx = (*self.repaint).clone();
+            std::thread::spawn(move || {
+                let n = fileops::tree_size(&p);
+                let _ = tx.send((p, n));
+                ctx.request_repaint();
+            });
+        }
+        self.folder_sizes.get(path).copied().flatten()
+    }
+
+    fn current_dir(&self) -> Option<PathBuf> {
+        self.tab_ref().loc.folder().map(Path::to_path_buf)
+    }
+
+    fn poll(&mut self, ctx: &egui::Context) {
+        self.thumbs.poll(ctx);
+        self.labels.poll(self.now);
+        self.poll_update(ctx);
+        let (sort, hidden, now) = (self.settings.sort, self.settings.show_hidden, self.now);
+        for t in &mut self.tabs {
+            t.poll(ctx, sort, hidden, now);
+        }
+        while let Ok((p, info)) = self.probe_rx.try_recv() {
+            if let Some(d) = info.as_ref().and_then(|i| i.duration) {
+                self.thumbs.set_duration(&p, d);
+            }
+            self.media.insert(p, info);
+        }
+        while let Ok((p, n)) = self.size_rx.try_recv() {
+            self.folder_sizes.insert(p, Some(n));
+        }
+        // Finished file operations: undo entry, select results, report errors.
+        let mut finished = Vec::new();
+        self.jobs.retain(|j| {
+            if j.finished.load(std::sync::atomic::Ordering::Acquire) {
+                finished.push(j.clone());
+                false
+            } else {
+                true
+            }
+        });
+        for j in finished {
+            let errors = j.errors.lock().unwrap().clone();
+            let done: Vec<PathBuf> = j.done.lock().unwrap().iter().map(|(_, t)| t.clone()).filter(|t| !t.as_os_str().is_empty()).collect();
+            if let Some(u) = Undo::for_job(&j) {
+                let n = j.done.lock().unwrap().len();
+                let msg = match j.kind {
+                    OpKind::Copy => format!("Copied {n} item{}", if n == 1 { "" } else { "s" }),
+                    OpKind::Move => format!("Moved {n} item{}", if n == 1 { "" } else { "s" }),
+                    OpKind::Recycle => format!("Moved {n} item{} to the Recycle Bin", if n == 1 { "" } else { "s" }),
+                    OpKind::Delete => String::new(),
+                };
+                self.undo.push(u);
+                self.toast_undo(msg);
+            }
+            if matches!(j.kind, OpKind::Copy | OpKind::Move) && !done.is_empty() {
+                let dir = done[0].parent().map(Path::to_path_buf);
+                let t = self.tab();
+                if t.loc.folder() == dir.as_deref() {
+                    t.select_after_load = done.clone();
+                    t.reload(ctx);
+                }
+            }
+            if j.kind == OpKind::Move && self.clip.as_ref().is_some_and(|c| c.1) {
+                self.clip = None;
+            }
+            if let Some(e) = errors.first() {
+                let more = if errors.len() > 1 { format!(" (and {} more)", errors.len() - 1) } else { String::new() };
+                self.toast(format!("{e}{more}"));
+            }
+            for t in &mut self.tabs {
+                t.dirty_since.get_or_insert(now);
+            }
+            self.space.mark_stale();
+        }
+        if self.now - self.drives_at > 5.0 {
+            self.drives_at = self.now;
+            self.drives = shell::drives();
+        }
+        self.space.poll(ctx);
+        self.toasts.retain(|t| t.until > now);
+        if !self.toasts.is_empty() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(250));
+        }
+        if self.settings_dirty.is_some_and(|t| now - t > 0.8) {
+            self.settings_dirty = None;
+            self.settings.save();
+        }
+    }
+
+    /// Automatic update checks (an hour after the last one, then every six
+    /// hours), and toasts for checks started from the menu.
+    fn poll_update(&mut self, ctx: &egui::Context) {
+        use crate::update::{self, Phase};
+        if self.now >= self.update_next {
+            self.update_next = self.now + 60.0;
+            if update::check_due(update::unix_now(), update::load_saved().last_check, self.update_checked) {
+                self.update_checked = true;
+                update::start_check(self.settings.update_prerelease, self.settings.auto_update, false, ctx.clone());
+            }
+        }
+        let st = update::state();
+        if st.phase != self.update_seen {
+            self.update_seen = st.phase.clone();
+            let v = st.release.as_ref().map(|r| r.version.to_string()).unwrap_or_default();
+            match &st.phase {
+                Phase::UpToDate if st.manual => self.toast(format!("sift {} is the newest version", update::current())),
+                Phase::Failed(e) if st.manual => self.toast(format!("Couldn't check for updates: {e}")),
+                Phase::Available if st.manual && !update::can_install() => self.toast(format!("sift {v} is out: this copy came from a zip, so get it from the releases page")),
+                Phase::Ready => self.toast(format!("sift {v} is ready: it installs when you close sift")),
+                _ => {}
+            }
+        }
+        if matches!(st.phase, Phase::Checking | Phase::Downloading(..)) {
+            ctx.request_repaint_after(std::time::Duration::from_millis(500));
+        }
+    }
+
+    /// The status bar's update corner.
+    fn update_status(th: Theme, ui: &mut egui::Ui, ctx: &egui::Context) {
+        use crate::update::{self, Phase};
+        let st = update::state();
+        let v = st.release.as_ref().map(|r| r.version.to_string()).unwrap_or_default();
+        match st.phase {
+            Phase::Ready => {
+                let b = egui::Button::new(RichText::new(format!("Restart to update to {v}")).color(Color32::WHITE).small()).fill(th.accent).corner_radius(10.0);
+                if ui.add(b).on_hover_text("Closes sift, installs the update and opens sift again").clicked() {
+                    update::install_on_exit(true);
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            }
+            Phase::Available => {
+                let page = st.release.as_ref().map(|r| r.page.clone()).unwrap_or_else(|| update::RELEASES_PAGE.into());
+                if ui.add(egui::Label::new(RichText::new(format!("sift {v} is out")).color(th.accent).small()).sense(Sense::click())).on_hover_text(&page).clicked() {
+                    let _ = shell::open(Path::new(&page));
+                }
+            }
+            Phase::Downloading(d, t) => {
+                ui.label(RichText::new(format!("Downloading sift {v}… {:.0}%", d as f64 * 100.0 / t.max(1) as f64)).color(th.text_faint).small());
+            }
+            _ => {}
+        }
+    }
+
+    /// Advance both players and draw their newest frames (before the views,
+    /// so tiles can show this frame's picture).
+    fn players(&mut self, frame: &mut eframe::Frame) {
+        let Some(gl) = frame.gl().cloned() else { return };
+        let now = self.now;
+        if let Some(p) = &mut self.hover {
+            p.tick(now);
+            self.hover_tex = p.frame(&gl, frame, self.hover_px.0, self.hover_px.1, now);
+        }
+        if let Some(p) = &mut self.pane_player {
+            p.tick(now);
+            self.pane_tex = p.frame(&gl, frame, self.pane_px.0, self.pane_px.1, now);
+        }
+    }
+
+    /// Start, switch or stop the hover preview after the views said what's under the mouse.
+    fn settle_hover(&mut self, ctx: &egui::Context) {
+        let wanted = if self.settings.hover_play { self.hover_wanted.take() } else { None };
+        if wanted != self.hover_target {
+            self.hover_target = wanted.clone();
+            self.hover_since = self.now;
+        }
+        let Some(p) = self.hover.as_mut() else { return };
+        match wanted {
+            Some(w) => {
+                if p.path.as_ref() != Some(&w) {
+                    if self.now - self.hover_since >= crate::preview::HOVER_DELAY {
+                        p.load(&w, self.now, self.settings.hover_sound, 10.0, false);
+                    } else {
+                        ctx.request_repaint_after(std::time::Duration::from_millis(60));
+                    }
+                }
+                ctx.request_repaint();
+            }
+            None => p.stop(),
+        }
+    }
+
+    pub fn hwnd_from(frame: &eframe::Frame) -> isize {
+        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+        match frame.window_handle().map(|h| h.as_raw()) {
+            Ok(RawWindowHandle::Win32(w)) => w.hwnd.get(),
+            _ => 0,
+        }
+    }
+
+    // ------------------------------------------------------------ actions
+
+    fn apply(&mut self, a: Action, ctx: &egui::Context) {
+        match a {
+            Action::Open(p) => {
+                if p.is_dir() {
+                    self.tab().view = TabView::Files;
+                    self.tab().go(Location::Folder(p.clone()), ctx);
+                    self.settings.remember_recent(&p);
+                    self.save_soon();
+                } else {
+                    // Video and audio open in scrub when it's installed
+                    // (Windows would hand an MP3 to Media Player).
+                    let ext = entries::ext_of(&p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default());
+                    let media = matches!(entries::kind_of(&ext, false), entries::Kind::Video | entries::Kind::Audio);
+                    let r = if media && shell::scrub_exe().is_some() { shell::open_in_scrub(&p) } else { shell::open(&p) };
+                    if let Err(e) = r {
+                        self.toast(format!("{e:#}"));
+                    }
+                }
+            }
+            Action::OpenNewTab(p) => {
+                let mut t = Tab::new(Location::Folder(p));
+                t.reload(ctx);
+                self.tabs.push(t);
+            }
+            Action::Navigate(loc) => {
+                self.tab().view = TabView::Files;
+                self.tab().go(loc, ctx);
+            }
+            Action::ContextMenu { extended } => {
+                let paths = self.tab_ref().selected_paths();
+                if paths.is_empty() {
+                    return;
+                }
+                match shell::context_menu(self.hwnd, &paths, extended) {
+                    MenuOutcome::Rename => self.apply(Action::Rename(paths[0].clone()), ctx),
+                    MenuOutcome::Delete => self.apply(Action::Recycle(paths), ctx),
+                    MenuOutcome::AskClaude => self.apply(Action::AskClaude(paths), ctx),
+                    MenuOutcome::Tags => self.apply(Action::TagPicker { paths, pos: None }, ctx),
+                    MenuOutcome::Done(_) | MenuOutcome::Cancelled => {}
+                    MenuOutcome::Unsupported => self.fallback = Some((paths, ctx.pointer_latest_pos().unwrap_or_default())),
+                }
+            }
+            Action::BackgroundMenu { extended } => {
+                let Some(dir) = self.current_dir() else { return };
+                if shell::background_menu(self.hwnd, &dir, extended) == MenuOutcome::Unsupported {
+                    self.fallback = Some((Vec::new(), ctx.pointer_latest_pos().unwrap_or_default()));
+                }
+            }
+            Action::Info(p) => {
+                if let Ok(e) = Entry::from_path(&p) {
+                    self.info = Some(InfoCard { entry: e, pos: ctx.pointer_latest_pos().unwrap_or(egui::pos2(200.0, 200.0)) });
+                }
+            }
+            Action::DropOn { target, paths, copy } => {
+                let paths: Vec<PathBuf> = paths.into_iter().filter(|p| p != &target && p.parent() != Some(&target)).collect();
+                if !paths.is_empty() {
+                    // Across drives a drag copies, like Explorer; Ctrl forces a copy.
+                    let other_drive = paths[0].components().next() != target.components().next();
+                    let kind = if copy || other_drive { OpKind::Copy } else { OpKind::Move };
+                    self.jobs.push(fileops::start(kind, paths, Some(target)));
+                }
+            }
+            Action::Rename(p) => self.tab().start_rename(&p),
+            Action::CommitRename => {
+                let Some(r) = self.tab().rename.take() else { return };
+                let old_name = r.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                if r.text.trim() == old_name || r.text.trim().is_empty() {
+                    return;
+                }
+                match fileops::rename(&r.path, r.text.trim()) {
+                    Ok(newp) => {
+                        self.thumbs.forget(&r.path);
+                        self.undo.push(Undo::Renamed { from: r.path, to: newp.clone() });
+                        let t = self.tab();
+                        t.select_after_load = vec![newp];
+                        t.reload(ctx);
+                    }
+                    Err(e) => self.toast(format!("{e:#}")),
+                }
+            }
+            Action::Recycle(paths) => {
+                if !paths.is_empty() {
+                    self.hover_stop_if_in(&paths);
+                    self.jobs.push(fileops::start(OpKind::Recycle, paths, None));
+                }
+            }
+            Action::DeleteForever(paths) => {
+                if !paths.is_empty() {
+                    self.confirm = Some(Confirm::DeleteForever(paths));
+                }
+            }
+            Action::Copy | Action::Cut => {
+                let cut = matches!(a, Action::Cut);
+                let paths = self.tab_ref().selected_paths();
+                if paths.is_empty() {
+                    return;
+                }
+                shell::clipboard_set(self.hwnd, &paths, cut);
+                let n = paths.len();
+                self.clip = Some((paths, cut));
+                self.toast(format!("{} {n} item{}", if cut { "Cut" } else { "Copied" }, if n == 1 { "" } else { "s" }));
+            }
+            Action::Paste => {
+                let Some(dir) = self.current_dir() else { return };
+                let (paths, cut) = match shell::clipboard_get(self.hwnd).or_else(|| self.clip.clone()) {
+                    Some(c) => c,
+                    None => return,
+                };
+                if paths.is_empty() {
+                    return;
+                }
+                self.jobs.push(fileops::start(if cut { OpKind::Move } else { OpKind::Copy }, paths, Some(dir)));
+            }
+            Action::Undo => {
+                if let Some(u) = self.undo.pop() {
+                    let label = u.label();
+                    match u.apply() {
+                        Ok(()) => self.toast(format!("{label}: done")),
+                        Err(e) => self.toast(format!("Couldn't undo: {e:#}")),
+                    }
+                    let now = self.now;
+                    for t in &mut self.tabs {
+                        t.dirty_since.get_or_insert(now);
+                    }
+                }
+            }
+            Action::NewFolder | Action::NewTextFile => {
+                let Some(dir) = self.current_dir() else { return };
+                let r = if matches!(a, Action::NewFolder) { fileops::new_folder(&dir) } else { fileops::new_text_file(&dir) };
+                match r {
+                    Ok(p) => {
+                        self.undo.push(Undo::Created(p.clone()));
+                        let t = self.tab();
+                        t.rename_after_load = Some(p);
+                        t.reload(ctx);
+                    }
+                    Err(e) => self.toast(format!("{e:#}")),
+                }
+            }
+            Action::Properties(paths) => {
+                if let Err(e) = shell::properties(self.hwnd, &paths) {
+                    // Elsewhere: sift's own info card.
+                    if let Some(p) = paths.first() {
+                        self.apply(Action::Info(p.clone()), ctx);
+                    } else {
+                        self.toast(format!("{e:#}"));
+                    }
+                }
+            }
+            Action::OpenWith(p) => {
+                if let Err(e) = shell::open_with(self.hwnd, &p) {
+                    self.toast(format!("{e:#}"));
+                }
+            }
+            Action::CopyPath(paths) => {
+                let text = paths.iter().map(|p| if cfg!(windows) { format!("\"{}\"", p.display()) } else { p.display().to_string() }).collect::<Vec<_>>().join("\n");
+                ctx.copy_text(text);
+                self.toast("Path copied");
+            }
+            Action::Terminal(d) => {
+                if let Err(e) = shell::open_terminal(&d) {
+                    self.toast(format!("{e:#}"));
+                }
+            }
+            Action::Reveal(p) => {
+                if let Some(parent) = p.parent() {
+                    let from_space = self.tab_ref().view == TabView::Space;
+                    self.tab().view = TabView::Files;
+                    let t = self.tab();
+                    let depth = t.back.len();
+                    t.go(Location::Folder(parent.to_path_buf()), ctx);
+                    if from_space {
+                        if t.back.len() == depth {
+                            // Already in that folder: still give Back a step to return on.
+                            t.back.push(t.loc.clone());
+                        }
+                        t.space_return = Some(t.back.len());
+                    }
+                    t.select_after_load = vec![p];
+                }
+            }
+            Action::Pin(p) => {
+                if !self.settings.pinned.contains(&p) {
+                    self.settings.pinned.push(p);
+                    self.save_soon();
+                }
+            }
+            Action::Unpin(p) => {
+                self.settings.pinned.retain(|x| x != &p);
+                self.save_soon();
+            }
+            Action::OpenInScrub(p) => {
+                if let Err(e) = shell::open_in_scrub(&p) {
+                    self.toast(format!("{e:#}"));
+                }
+            }
+            Action::Analyze(p) => {
+                self.tab().view = TabView::Space;
+                self.space.open(p);
+            }
+            Action::SelectAll => self.tab().select_all(),
+            Action::Toast(s) => self.toast(s),
+            Action::AskClaude(paths) => {
+                // Anything the space screens know about it goes in the question.
+                let context = paths.first().and_then(|p| self.space.dupe_of(p)).map(|d| format!("My disk tool lists it as a likely duplicate: {} copies of {}.", d.paths.len(), entries::human_size(d.size)));
+                match crate::claude::ask(&paths, context.as_deref()) {
+                    Ok(w) => self.toast(format!("Asking Claude in {w}")),
+                    Err(e) => self.toast(format!("Couldn't open Claude: {e:#}")),
+                }
+            }
+            Action::Library(kind) => {
+                let roots: Vec<PathBuf> = self.drives.iter().map(|d| d.mount.clone()).collect();
+                let title = library_title(kind);
+                let mut t = Tab::new(Location::Computer);
+                t.start_library(kind, title, ctx, &roots);
+                self.tabs.push(t);
+                self.active = self.tabs.len() - 1;
+            }
+            Action::ShowLabel(q) => {
+                let title = match &q {
+                    LabelQuery::Tag(_, n) => format!("Tag: {n}"),
+                    LabelQuery::Person(_, n) => format!("Person: {n}"),
+                    LabelQuery::Favorites => "Favourites".to_string(),
+                };
+                // Already open in a tab: go there and refresh it.
+                let paths = self.labels.files_for(&q);
+                if paths.is_empty() {
+                    self.toast(format!("{title}: none of its files are on this PC right now."));
+                    return;
+                }
+                if let Some(i) = self.tabs.iter().position(|t| t.search.as_ref().is_some_and(|s| s.query == title)) {
+                    self.tabs.remove(i);
+                    if self.active >= self.tabs.len() && !self.tabs.is_empty() {
+                        self.active = self.tabs.len() - 1;
+                    }
+                }
+                self.apply(Action::ShowFiles { title, paths }, ctx);
+            }
+            Action::TagPicker { paths, pos } => {
+                let pos = pos.or_else(|| ctx.pointer_latest_pos()).unwrap_or(egui::pos2(300.0, 200.0));
+                if let Err(e) = self.labels.open_picker(&paths, pos) {
+                    self.toast(e);
+                }
+            }
+            Action::TagFiles { paths, tag } => {
+                if let Err(e) = self.labels.set_tag_on(&paths, tag, true) {
+                    self.toast(e);
+                }
+            }
+            Action::Untag { paths, tag } => {
+                if let Err(e) = self.labels.set_tag_on(&paths, tag, false) {
+                    self.toast(e);
+                }
+            }
+            Action::ShowFiles { title, paths } => {
+                let mut t = Tab::new(Location::Computer);
+                t.show_list(title, paths.iter().filter_map(|p| entries::Entry::from_path(p).ok()).collect());
+                t.resort(self.settings.sort, self.settings.show_hidden);
+                self.tabs.push(t);
+                self.active = self.tabs.len() - 1;
+            }
+        }
+    }
+
+    fn hover_stop_if_in(&mut self, paths: &[PathBuf]) {
+        if let Some(p) = &mut self.hover {
+            if p.path.as_ref().is_some_and(|x| paths.iter().any(|y| x.starts_with(y))) {
+                p.stop();
+            }
+        }
+        if let Some(p) = &mut self.pane_player {
+            if p.path.as_ref().is_some_and(|x| paths.iter().any(|y| x.starts_with(y))) {
+                p.stop();
+            }
+        }
+    }
+
+    // ------------------------------------------------------------ keyboard
+
+    fn keyboard(&mut self, ctx: &egui::Context) {
+        let typing = ctx.wants_keyboard_input();
+        let (m, pressed, text) = ctx.input(|i| {
+            let keys: Vec<Key> = i.events.iter().filter_map(|e| match e {
+                egui::Event::Key { key, pressed: true, .. } => Some(*key),
+                _ => None,
+            }).collect();
+            let text: String = i.events.iter().filter_map(|e| if let egui::Event::Text(t) = e { Some(t.clone()) } else { None }).collect();
+            (i.modifiers, keys, text)
+        });
+        let cmd = m.command;
+        for k in pressed.iter().copied() {
+            // These work even while typing in the search or address box.
+            match (k, cmd, m.shift, m.alt) {
+                (Key::T, true, false, _) => {
+                    let loc = self.tab_ref().loc.clone();
+                    let mut t = Tab::new(loc);
+                    t.reload(ctx);
+                    self.tabs.push(t);
+                    self.active = self.tabs.len() - 1;
+                    continue;
+                }
+                (Key::W, true, _, _) => {
+                    self.close_tab(self.active);
+                    continue;
+                }
+                (Key::Tab, true, shift, _) => {
+                    let n = self.tabs.len();
+                    self.active = if shift { (self.active + n - 1) % n } else { (self.active + 1) % n };
+                    continue;
+                }
+                (Key::L, true, _, _) | (Key::D, false, false, true) | (Key::F4, false, false, false) => {
+                    self.address_edit = self.current_dir().map(|d| d.display().to_string());
+                    continue;
+                }
+                (Key::Slash, true, _, _) => {
+                    self.help.keys = !self.help.keys;
+                    continue;
+                }
+                (Key::F1, _, _, _) => {
+                    self.feedback.load();
+                    self.feedback.open = !self.feedback.open;
+                    continue;
+                }
+                (Key::F, true, _, _) | (Key::E, true, _, _) | (Key::F3, false, _, _) => {
+                    self.focus_search = true;
+                    continue;
+                }
+                _ => {}
+            }
+            if typing {
+                continue;
+            }
+            let tab = &mut self.tabs[self.active];
+            let n = tab.visible.len();
+            let cols = self.grid_cols.max(1);
+            let details = self.settings.view == ViewMode::Details;
+            let f = tab.focus;
+            match k {
+                Key::ArrowLeft if m.alt => tab.go_back(ctx),
+                Key::ArrowRight if m.alt => tab.go_forward(ctx),
+                Key::ArrowUp if m.alt => tab.go_up(ctx),
+                Key::Backspace => tab.go_back(ctx),
+                Key::ArrowDown if n > 0 => tab.move_focus(f.map(|f| f + if details { 1 } else { cols }).unwrap_or(0), m.shift),
+                Key::ArrowUp if n > 0 => tab.move_focus(f.map(|f| f.saturating_sub(if details { 1 } else { cols })).unwrap_or(0), m.shift),
+                Key::ArrowRight if n > 0 && !details => tab.move_focus(f.map(|f| f + 1).unwrap_or(0), m.shift),
+                Key::ArrowLeft if n > 0 && !details => tab.move_focus(f.map(|f| f.saturating_sub(1)).unwrap_or(0), m.shift),
+                Key::Home if n > 0 => tab.move_focus(0, m.shift),
+                Key::End if n > 0 => tab.move_focus(n - 1, m.shift),
+                Key::PageDown if n > 0 => tab.move_focus(f.unwrap_or(0) + if details { 20 } else { cols * 4 }, m.shift),
+                Key::PageUp if n > 0 => tab.move_focus(f.unwrap_or(0).saturating_sub(if details { 20 } else { cols * 4 }), m.shift),
+                Key::Enter if m.alt => {
+                    let p = tab.selected_paths();
+                    self.actions.push(Action::Properties(p));
+                }
+                Key::Enter => {
+                    for e in tab.selected_entries() {
+                        self.actions.push(Action::Open(e.path.clone()));
+                        if e.is_dir {
+                            break;
+                        }
+                    }
+                }
+                Key::F2 => {
+                    if let Some(p) = tab.selected_paths().first() {
+                        self.actions.push(Action::Rename(p.clone()));
+                    }
+                }
+                Key::Delete if m.shift => self.actions.push(Action::DeleteForever(tab.selected_paths())),
+                Key::Delete => self.actions.push(Action::Recycle(tab.selected_paths())),
+                Key::A if cmd => tab.select_all(),
+                Key::C if cmd && m.shift => self.actions.push(Action::CopyPath(tab.selected_paths())),
+                Key::C if cmd => self.actions.push(Action::Copy),
+                Key::X if cmd => self.actions.push(Action::Cut),
+                Key::V if cmd => self.actions.push(Action::Paste),
+                Key::Z if cmd => self.actions.push(Action::Undo),
+                Key::N if cmd && m.shift => self.actions.push(Action::NewFolder),
+                Key::F5 => tab.reload(ctx),
+                Key::Escape => {
+                    if tab.search.is_some() {
+                        tab.reload(ctx);
+                    } else {
+                        tab.selected.clear();
+                    }
+                    self.info = None;
+                }
+                Key::Space if !cmd => {
+                    if let Some(p) = &mut self.pane_player {
+                        if p.path.is_some() {
+                            p.toggle_pause();
+                        }
+                    }
+                }
+                Key::M if !cmd => {
+                    if let Some(p) = &mut self.hover {
+                        if p.path.is_some() {
+                            p.toggle_sound();
+                            self.settings.hover_sound = !p.muted;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        // Type-ahead: letters jump to a matching name.
+        if !typing && !cmd && !m.alt && !text.is_empty() && !text.contains(' ') && !(text.len() == 1 && "mM".contains(&text)) {
+            let now = self.now;
+            self.tab().type_ahead(&text, now);
+        }
+        // Mouse back/forward buttons.
+        let (b4, b5) = ctx.input(|i| (i.pointer.button_pressed(egui::PointerButton::Extra1), i.pointer.button_pressed(egui::PointerButton::Extra2)));
+        if b4 {
+            self.tab().go_back(ctx);
+        }
+        if b5 {
+            self.tab().go_forward(ctx);
+        }
+    }
+
+    fn close_tab(&mut self, i: usize) {
+        if self.tabs.len() <= 1 {
+            return;
+        }
+        self.tabs.remove(i);
+        if self.active >= self.tabs.len() || self.active > i {
+            self.active = self.active.saturating_sub(1).min(self.tabs.len() - 1);
+        }
+    }
+
+    // ------------------------------------------------------------ chrome
+
+    fn tab_strip(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let th = self.theme;
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            let mut close = None;
+            let mut activate = None;
+            for (i, t) in self.tabs.iter().enumerate() {
+                let active = i == self.active;
+                let title = t.title();
+                let w = 190.0f32;
+                let (rect, resp) = ui.allocate_exact_size(vec2(w, 30.0), Sense::click());
+                let bg = if active { th.bg } else if resp.hovered() { th.hover } else { Color32::TRANSPARENT };
+                ui.painter().rect_filled(rect, CornerRadius { nw: 8, ne: 8, sw: 0, se: 0 }, bg);
+                let ir = egui::Rect::from_min_size(rect.min + vec2(10.0, 8.0), vec2(14.0, 14.0));
+                if t.view == TabView::Space {
+                    icons::paint(ui.painter(), ir, Icon::Pie, th.accent);
+                } else {
+                    icons::folder(ui.painter(), ir, th.folder);
+                }
+                let txt = truncate(&title, 22);
+                ui.painter().text(rect.left_center() + vec2(30.0, 0.0), egui::Align2::LEFT_CENTER, txt, egui::FontId::proportional(12.5), if active { th.text } else { th.text_weak });
+                if self.tabs.len() > 1 && (resp.hovered() || active) {
+                    let xr = egui::Rect::from_center_size(rect.right_center() - vec2(14.0, 0.0), vec2(18.0, 18.0));
+                    let xresp = ui.interact(xr, resp.id.with("x"), Sense::click());
+                    if xresp.hovered() {
+                        ui.painter().rect_filled(xr, CornerRadius::same(5), th.hover);
+                    }
+                    icons::paint(ui.painter(), xr.shrink(4.0), Icon::Close, th.text_weak);
+                    if xresp.clicked() {
+                        close = Some(i);
+                    }
+                }
+                if resp.clicked() {
+                    activate = Some(i);
+                }
+                if resp.middle_clicked() {
+                    close = Some(i);
+                }
+            }
+            if icons::button(ui, Icon::Plus, 26.0, false, true, "New tab (Ctrl+T)").clicked() {
+                let loc = self.tab_ref().loc.clone();
+                let mut t = Tab::new(loc);
+                t.reload(ctx);
+                self.tabs.push(t);
+                self.active = self.tabs.len() - 1;
+            }
+            if let Some(i) = activate {
+                self.active = i;
+            }
+            if let Some(i) = close {
+                self.close_tab(i);
+            }
+        });
+    }
+
+    fn toolbar(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let th = self.theme;
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 2.0;
+            let (can_back, can_fwd) = (self.tab_ref().can_go_back(), !self.tab_ref().forward.is_empty());
+            let can_up = self.tab_ref().loc != Location::Computer;
+            if icons::button(ui, Icon::Back, 30.0, false, can_back, "Back (Alt+Left)").clicked() {
+                self.tab().go_back(ctx);
+            }
+            if icons::button(ui, Icon::Forward, 30.0, false, can_fwd, "Forward (Alt+Right)").clicked() {
+                self.tab().go_forward(ctx);
+            }
+            if icons::button(ui, Icon::Up, 30.0, false, can_up, "Up (Alt+Up)").clicked() {
+                self.tab().go_up(ctx);
+            }
+            if icons::button(ui, Icon::Refresh, 30.0, false, true, "Refresh (F5)").clicked() {
+                self.tab().reload(ctx);
+                self.drives = shell::drives();
+            }
+            ui.add_space(8.0);
+            let right_w = 590.0;
+            let addr_w = (ui.available_width() - right_w).max(200.0);
+            self.address_bar(ui, ctx, addr_w);
+            ui.add_space(8.0);
+            self.search_box(ui, ctx, 210.0);
+            ui.add_space(6.0);
+            let v = self.settings.view;
+            if icons::button(ui, Icon::Grid, 30.0, v == ViewMode::Grid, true, "Thumbnails").clicked() {
+                self.settings.view = ViewMode::Grid;
+                self.save_soon();
+            }
+            if icons::button(ui, Icon::List, 30.0, v == ViewMode::Details, true, "Details").clicked() {
+                self.settings.view = ViewMode::Details;
+                self.save_soon();
+            }
+            if icons::button(ui, Icon::Eye, 30.0, self.settings.show_hidden, true, "Show hidden items").clicked() {
+                self.settings.show_hidden = !self.settings.show_hidden;
+                let h = self.settings.show_hidden;
+                for t in &mut self.tabs {
+                    t.refilter(h);
+                }
+                self.save_soon();
+            }
+            if icons::button(ui, Icon::Pane, 30.0, self.settings.preview_pane, true, "Preview pane").clicked() {
+                self.settings.preview_pane = !self.settings.preview_pane;
+                self.save_soon();
+            }
+            let space_on = self.tab_ref().view == TabView::Space;
+            if icons::button(ui, Icon::Pie, 30.0, space_on, true, "What's using space here").clicked() {
+                if space_on {
+                    self.tab().view = TabView::Files;
+                } else if let Some(d) = self.current_dir() {
+                    self.actions.push(Action::Analyze(d));
+                } else if let Some(d) = self.drives.first() {
+                    self.actions.push(Action::Analyze(d.mount.clone()));
+                }
+            }
+            self.theme_menu(ui, ctx);
+            let (done, total, _) = self.feedback.counts();
+            let label = if done == 0 { "Feedback".to_string() } else { format!("Feedback {done}/{total}") };
+            if ui.add(egui::Button::new(RichText::new(label).color(Color32::WHITE).size(12.5)).fill(th.accent).corner_radius(13.0)).on_hover_text("Things to test, and notes for the developer (F1)").clicked() {
+                self.feedback.load();
+                self.feedback.open = !self.feedback.open;
+            }
+        });
+    }
+
+    pub fn set_sort(&mut self, k: crate::entries::SortKey) {
+        let s = &mut self.settings.sort;
+        if s.key == k {
+            s.descending = !s.descending;
+        } else {
+            s.key = k;
+            // Dates and sizes read best biggest/newest first.
+            s.descending = matches!(k, crate::entries::SortKey::Modified | crate::entries::SortKey::Size);
+        }
+        let (s, h) = (self.settings.sort, self.settings.show_hidden);
+        for t in &mut self.tabs {
+            t.resort(s, h);
+        }
+        self.save_soon();
+    }
+
+    fn address_bar(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, width: f32) {
+        let th = self.theme;
+        let h = 30.0;
+        if let Some(text) = &mut self.address_edit {
+            let resp = ui.add_sized(vec2(width, h), egui::TextEdit::singleline(text).margin(vec2(10.0, 6.0)).hint_text("Type a path"));
+            if !resp.has_focus() && !resp.lost_focus() {
+                resp.request_focus();
+            }
+            if resp.lost_focus() {
+                let go = ui.input(|i| i.key_pressed(Key::Enter));
+                let typed = text.clone();
+                self.address_edit = None;
+                if go {
+                    let cur = self.current_dir().unwrap_or_default();
+                    let p = entries::resolve_typed_path(&typed, &cur);
+                    if p.is_dir() {
+                        self.actions.push(Action::Open(p));
+                    } else if p.is_file() {
+                        self.actions.push(Action::Reveal(p));
+                    } else {
+                        self.toast(format!("Windows can't find '{typed}'."));
+                    }
+                }
+            }
+            return;
+        }
+        let (rect, resp) = ui.allocate_exact_size(vec2(width, h), Sense::click());
+        ui.painter().rect_filled(rect, CornerRadius::same(8), ui.visuals().extreme_bg_color);
+        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect.shrink2(vec2(6.0, 2.0))).layout(Layout::left_to_right(Align::Center)));
+        child.spacing_mut().item_spacing.x = 0.0;
+        let loc = self.tab_ref().loc.clone();
+        let mut crumbs: Vec<(String, Location)> = vec![("This PC".into(), Location::Computer)];
+        if let Location::Folder(p) = &loc {
+            crumbs.extend(entries::crumbs(p).into_iter().map(|(l, p)| (l, Location::Folder(p))));
+        }
+        if let Some(s) = &self.tab_ref().search {
+            crumbs.push((format!("Search results for \"{}\"", s.query), loc.clone()));
+        }
+        // Keep the end visible: drop leading crumbs that don't fit.
+        let avail = rect.width() - 20.0;
+        let est = |s: &str| s.chars().count() as f32 * 7.4 + 26.0;
+        let mut start = 0;
+        while start + 1 < crumbs.len() && crumbs[start..].iter().map(|c| est(&c.0)).sum::<f32>() > avail {
+            start += 1;
+        }
+        if start > 0 {
+            child.label(RichText::new("…").color(th.text_faint));
+        }
+        let n = crumbs.len();
+        for (i, (label, target)) in crumbs.into_iter().enumerate().skip(start) {
+            let last = i + 1 == n;
+            let r = child.add(egui::Button::new(RichText::new(&label).color(if last { th.text } else { th.text_weak })).frame(false).min_size(vec2(0.0, 24.0)));
+            if r.clicked() && !last {
+                self.actions.push(Action::Navigate(target.clone()));
+            }
+            if let Location::Folder(p) = &target {
+                let payload_target = p.clone();
+                if let Some(paths) = r.dnd_release_payload::<crate::browser::DragFiles>() {
+                    let copy = ctx.input(|i| i.modifiers.ctrl);
+                    self.actions.push(Action::DropOn { target: payload_target, paths: paths.0.clone(), copy });
+                }
+            }
+            if !last {
+                let (cr, _) = child.allocate_exact_size(vec2(14.0, 14.0), Sense::hover());
+                icons::paint(child.painter(), cr.shrink(2.0), Icon::Forward, th.text_faint);
+            }
+        }
+        if resp.clicked() {
+            self.address_edit = self.current_dir().map(|d| d.display().to_string());
+        }
+    }
+
+    /// The toolbar's theme button: every theme with its colors, click to wear it.
+    fn theme_menu(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let th = self.theme;
+        let r = icons::button(ui, if th.dark { Icon::Moon } else { Icon::Sun }, 30.0, false, true, "Theme");
+        let id = ui.make_persistent_id("theme-menu");
+        if r.clicked() {
+            ui.memory_mut(|m| m.toggle_popup(id));
+        }
+        let mut pick = None;
+        egui::popup_below_widget(ui, id, &r, egui::PopupCloseBehavior::CloseOnClickOutside, |ui| {
+            ui.set_min_width(230.0);
+            ui.label(RichText::new("Theme").strong());
+            egui::ScrollArea::vertical().max_height(ctx.screen_rect().height() - 160.0).show(ui, |ui| {
+                for t in Theme::all() {
+                    let on = t.name == th.name;
+                    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 30.0), Sense::click());
+                    if on || resp.hovered() {
+                        ui.painter().rect_filled(rect, CornerRadius::same(6), if on { th.selected } else { th.hover });
+                    }
+                    // Swatch: the theme's background with its accent sweep.
+                    let sw = egui::Rect::from_min_size(rect.min + vec2(6.0, 6.0), vec2(44.0, 18.0));
+                    ui.painter().rect_filled(sw, CornerRadius::same(4), t.bg);
+                    let strip = egui::Rect::from_min_max(egui::pos2(sw.left() + 4.0, sw.center().y - 2.0), egui::pos2(sw.right() - 4.0, sw.center().y + 3.0));
+                    let n = 12;
+                    for k in 0..n {
+                        let f0 = k as f32 / n as f32;
+                        let seg = egui::Rect::from_min_max(egui::pos2(strip.left() + strip.width() * f0, strip.top()), egui::pos2(strip.left() + strip.width() * (f0 + 1.0 / n as f32), strip.bottom()));
+                        ui.painter().rect_filled(seg, CornerRadius::ZERO, t.sample(f0));
+                    }
+                    ui.painter().rect_stroke(sw, CornerRadius::same(4), Stroke::new(1.0_f32, th.line), egui::StrokeKind::Inside);
+                    ui.painter().text(egui::pos2(sw.right() + 10.0, rect.center().y), egui::Align2::LEFT_CENTER, t.name, egui::FontId::proportional(13.5), th.text);
+                    if resp.clicked() {
+                        pick = Some(t);
+                    }
+                }
+            });
+        });
+        if let Some(t) = pick {
+            self.set_theme(t, ctx);
+        }
+    }
+
+    fn search_box(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, width: f32) {
+        let th = self.theme;
+        let hint = format!("Search {}", truncate(&self.tab_ref().loc.title(), 18));
+        let hidden = self.settings.show_hidden;
+        let focus = std::mem::take(&mut self.focus_search);
+        let roots: Vec<PathBuf> = self.drives.iter().map(|d| d.mount.clone()).collect();
+        let now = self.now;
+        let tab = &mut self.tabs[self.active];
+        let lib = tab.search.as_ref().is_some_and(|s| s.library.is_some());
+        let pc = tab.loc == Location::Computer && !lib;
+        let mut text = tab.filter.clone();
+        let resp = ui.add_sized(vec2(width, 30.0), egui::TextEdit::singleline(&mut text).hint_text(hint).margin(egui::Margin { left: 10, right: 28, top: 6, bottom: 6 }));
+        icons::paint(ui.painter(), egui::Rect::from_center_size(resp.rect.right_center() - vec2(16.0, 0.0), vec2(14.0, 14.0)), Icon::Search, th.text_faint);
+        if focus {
+            resp.request_focus();
+        }
+        // On This PC, start listing every drive as soon as the box is used,
+        // so the first search is quick too.
+        if pc && (resp.gained_focus() || focus) {
+            crate::search::warm(&roots);
+        }
+        if resp.changed() {
+            tab.filter = text.clone();
+            if lib {
+                // A library filters what it found, like a folder.
+            } else if text.trim().is_empty() {
+                self.search_due = None;
+                if tab.search.is_some() {
+                    tab.reload(ctx);
+                }
+            } else if pc || tab.search.is_some() {
+                // This PC (and a search already showing) searches as you type.
+                self.search_due = Some(now + 0.18);
+                ctx.request_repaint_after(std::time::Duration::from_millis(200));
+            }
+            tab.refilter(hidden);
+        }
+        // Enter searches subfolders too.
+        if !lib && resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) && !text.trim().is_empty() {
+            self.search_due = None;
+            tab.start_search(text.trim().to_string(), ctx, &roots);
+        }
+        if resp.has_focus() && ui.input(|i| i.key_pressed(Key::Escape)) {
+            tab.filter.clear();
+            self.search_due = None;
+            if tab.search.is_some() && !lib {
+                tab.reload(ctx);
+            }
+            tab.refilter(hidden);
+        }
+        if let Some(t) = self.search_due {
+            if now >= t {
+                self.search_due = None;
+                let q = tab.filter.trim().to_string();
+                if !q.is_empty() {
+                    tab.start_search(q, ctx, &roots);
+                }
+            } else {
+                ctx.request_repaint_after(std::time::Duration::from_millis(30));
+            }
+        }
+        resp.on_hover_text(if pc { "Searches every drive as you type." } else { "Filters this folder as you type. Press Enter to search subfolders too." });
+    }
+
+    fn sidebar(&mut self, ui: &mut egui::Ui) {
+        let th = self.theme;
+        let cur = self.tab_ref().loc.clone();
+        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            ui.add_space(6.0);
+            section(ui, &th, "Places");
+            let places: Vec<(Icon, &str, Option<PathBuf>)> = vec![
+                (Icon::Home, "Home", dirs::home_dir()),
+                (Icon::Desktop, "Desktop", dirs::desktop_dir()),
+                (Icon::Documents, "Documents", dirs::document_dir()),
+                (Icon::Downloads, "Downloads", dirs::download_dir()),
+                (Icon::Pictures, "Pictures", dirs::picture_dir()),
+                (Icon::Music, "Music", dirs::audio_dir()),
+                (Icon::Videos, "Videos", dirs::video_dir()),
+            ];
+            for (icon, label, p) in places {
+                let Some(p) = p.filter(|p| p.is_dir()) else { continue };
+                let on = cur.folder() == Some(&p);
+                let r = side_item(ui, &th, icon, label, on, None);
+                self.side_item_actions(&r, &p);
+            }
+            ui.add_space(8.0);
+            section(ui, &th, "Pinned");
+            if self.settings.pinned.is_empty() {
+                ui.label(RichText::new("Right-click a folder → Pin, or drag one here.").color(th.text_faint).small());
+                let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 6.0), Sense::hover());
+                let _ = r;
+                if let Some(p) = resp.dnd_release_payload::<crate::browser::DragFiles>() {
+                    for f in p.0.iter().filter(|f| f.is_dir()) {
+                        self.actions.push(Action::Pin(f.clone()));
+                    }
+                }
+            }
+            let mut reorder = None;
+            for (i, p) in self.settings.pinned.clone().into_iter().enumerate() {
+                let label = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| p.display().to_string());
+                let on = cur.folder() == Some(&p);
+                let r = side_item(ui, &th, Icon::Star, &label, on, None);
+                let r = if p.is_dir() { r } else { r.on_hover_text("This folder isn't there right now (drive unplugged?)") };
+                if r.drag_started() {
+                    r.dnd_set_drag_payload(SideDrag(i));
+                }
+                if let Some(d) = r.dnd_release_payload::<SideDrag>() {
+                    reorder = Some((d.0, i));
+                }
+                if let Some(d) = r.dnd_hover_payload::<SideDrag>() {
+                    if d.0 != i {
+                        let y = if d.0 > i { r.rect.top() } else { r.rect.bottom() };
+                        ui.painter().hline(r.rect.x_range(), y, Stroke::new(2.0_f32, th.accent));
+                    }
+                }
+                self.side_item_actions(&r, &p);
+                let groups: Vec<String> = self.settings.groups.iter().map(|g| g.name.clone()).collect();
+                r.context_menu(|ui| {
+                    if ui.button("Unpin").clicked() {
+                        self.actions.push(Action::Unpin(p.clone()));
+                        ui.close_menu();
+                    }
+                    for (gi, g) in groups.iter().enumerate() {
+                        if ui.button(format!("Add to group \"{g}\"")).clicked() {
+                            self.group_add(gi, std::slice::from_ref(&p));
+                            ui.close_menu();
+                        }
+                    }
+                });
+            }
+            if let Some((from, to)) = reorder {
+                crate::settings::move_item(&mut self.settings.pinned, from, to);
+                self.save_soon();
+            }
+            self.groups_section(ui, &th);
+            self.labels_section(ui, &th);
+            ui.add_space(8.0);
+            section(ui, &th, "Libraries");
+            let lib_now = self.tab_ref().search.as_ref().and_then(|s| s.library);
+            for (icon, kind) in [(Icon::Videos, entries::Kind::Video), (Icon::Music, entries::Kind::Audio), (Icon::Pictures, entries::Kind::Image), (Icon::Documents, entries::Kind::Document)] {
+                let r = side_item(ui, &th, icon, library_title(kind), lib_now == Some(kind), None).on_hover_text("Every one on this PC, in one list. Narrow it down by folder at the top.");
+                if r.clicked() {
+                    // Switch to its tab if one's open.
+                    if let Some(i) = self.tabs.iter().position(|t| t.search.as_ref().and_then(|s| s.library) == Some(kind)) {
+                        self.active = i;
+                    } else {
+                        self.actions.push(Action::Library(kind));
+                    }
+                }
+            }
+            ui.add_space(8.0);
+            section(ui, &th, "Drives");
+            let on = cur == Location::Computer;
+            if side_item(ui, &th, Icon::Desktop, "This PC", on, None).clicked() {
+                self.actions.push(Action::Navigate(Location::Computer));
+            }
+            for d in self.drives.clone() {
+                let on = cur.folder() == Some(&d.mount);
+                let used = 1.0 - d.free as f32 / d.total.max(1) as f32;
+                let r = side_item(ui, &th, Icon::Drive, &d.label, on, Some(used));
+                let r = r.on_hover_text(format!("{} free of {}", human_size(d.free), human_size(d.total)));
+                self.side_item_actions(&r, &d.mount);
+            }
+            ui.add_space(8.0);
+            section(ui, &th, "Storage");
+            let space_on = self.tab_ref().view == TabView::Space;
+            if side_item(ui, &th, Icon::Pie, "What's using space", space_on, None).clicked() {
+                // Back to the last scan if there is one; else this folder.
+                let target = self.space.target.clone().or_else(|| self.current_dir()).or_else(|| self.drives.first().map(|d| d.mount.clone()));
+                if let Some(t) = target {
+                    self.actions.push(Action::Analyze(t));
+                }
+            }
+            if side_item(ui, &th, Icon::Trash, "Recycle Bin", false, None).clicked() {
+                if let Some(t) = shell::trash_folder() {
+                    self.actions.push(Action::Open(t));
+                } else if let Err(e) = shell::open_recycle_bin() {
+                    self.actions.push(Action::Toast(format!("{e:#}")));
+                }
+            }
+            ui.add_space(12.0);
+        });
+    }
+
+    /// Groups: named sets of folders that open together as tabs.
+    fn groups_section(&mut self, ui: &mut egui::Ui, th: &Theme) {
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            section(ui, th, "Groups");
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if icons::button(ui, Icon::Plus, 20.0, false, true, "Save the open tabs as a group").clicked() {
+                    let paths: Vec<PathBuf> = self.tabs.iter().filter_map(|t| t.loc.folder().map(Path::to_path_buf)).collect();
+                    let name = format!("Group {}", self.settings.groups.len() + 1);
+                    self.settings.groups.push(crate::settings::Group { name: name.clone(), paths });
+                    self.group_edit = Some((self.settings.groups.len() - 1, name));
+                    self.save_soon();
+                }
+            });
+        });
+        if self.settings.groups.is_empty() {
+            ui.label(RichText::new("Open the folders you use together in tabs, then + saves them as a group.").color(th.text_faint).small());
+            return;
+        }
+        let mut remove = None;
+        let mut reorder = None;
+        for (gi, g) in self.settings.groups.clone().into_iter().enumerate() {
+            if let Some((ei, text)) = &mut self.group_edit {
+                if *ei == gi {
+                    let r = ui.add(egui::TextEdit::singleline(text).desired_width(f32::INFINITY));
+                    if !r.has_focus() && !r.lost_focus() {
+                        r.request_focus();
+                    }
+                    if r.lost_focus() {
+                        let name = text.trim().to_string();
+                        if !name.is_empty() {
+                            self.settings.groups[gi].name = name;
+                            self.save_soon();
+                        }
+                        self.group_edit = None;
+                    }
+                    continue;
+                }
+            }
+            let r = side_item(ui, th, Icon::Folder, &format!("{}  ·  {}", g.name, g.paths.len()), false, None);
+            let tip = g.paths.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join("\n");
+            let r = r.on_hover_text(format!("Opens these as tabs:\n{tip}"));
+            if r.clicked() {
+                self.open_group(&g, false);
+            }
+            if r.drag_started() {
+                r.dnd_set_drag_payload(SideDrag(1000 + gi));
+            }
+            if let Some(d) = r.dnd_release_payload::<SideDrag>() {
+                if d.0 >= 1000 {
+                    reorder = Some((d.0 - 1000, gi));
+                } else if let Some(p) = self.settings.pinned.get(d.0).cloned() {
+                    self.group_add(gi, &[p]);
+                }
+            }
+            if let Some(p) = r.dnd_release_payload::<crate::browser::DragFiles>() {
+                let dirs: Vec<PathBuf> = p.0.iter().filter(|f| f.is_dir()).cloned().collect();
+                self.group_add(gi, &dirs);
+            }
+            let here = self.current_dir();
+            r.context_menu(|ui| {
+                if ui.button("Open as tabs").clicked() {
+                    self.open_group(&g, false);
+                    ui.close_menu();
+                }
+                if ui.button("Open instead of the current tabs").clicked() {
+                    self.open_group(&g, true);
+                    ui.close_menu();
+                }
+                if let Some(h) = &here {
+                    if !g.paths.contains(h) && ui.button("Add this folder").clicked() {
+                        self.group_add(gi, std::slice::from_ref(h));
+                        ui.close_menu();
+                    }
+                }
+                if ui.button("Replace with the open tabs").clicked() {
+                    self.settings.groups[gi].paths = self.tabs.iter().filter_map(|t| t.loc.folder().map(Path::to_path_buf)).collect();
+                    self.save_soon();
+                    ui.close_menu();
+                }
+                ui.menu_button("Remove a folder", |ui| {
+                    for p in &g.paths {
+                        if ui.button(p.display().to_string()).clicked() {
+                            self.settings.groups[gi].paths.retain(|x| x != p);
+                            self.save_soon();
+                            ui.close_menu();
+                        }
+                    }
+                });
+                if ui.button("Rename").clicked() {
+                    self.group_edit = Some((gi, g.name.clone()));
+                    ui.close_menu();
+                }
+                if ui.button("Delete group").clicked() {
+                    remove = Some(gi);
+                    ui.close_menu();
+                }
+            });
+        }
+        if let Some((from, to)) = reorder {
+            crate::settings::move_item(&mut self.settings.groups, from, to);
+            self.save_soon();
+        }
+        if let Some(i) = remove {
+            self.settings.groups.remove(i);
+            self.save_soon();
+        }
+    }
+
+    fn group_add(&mut self, gi: usize, paths: &[PathBuf]) {
+        if let Some(g) = self.settings.groups.get_mut(gi) {
+            for p in paths {
+                if !g.paths.contains(p) {
+                    g.paths.push(p.clone());
+                }
+            }
+            self.save_soon();
+        }
+    }
+
+    /// Open every folder of a group in its own tab (skipping ones already
+    /// open), or swap the current tabs for them.
+    fn open_group(&mut self, g: &crate::settings::Group, replace: bool) {
+        let ctx = (*self.repaint).clone();
+        if replace {
+            self.tabs.clear();
+        }
+        let mut first = None;
+        for p in g.paths.iter().filter(|p| p.is_dir()) {
+            if let Some(i) = self.tabs.iter().position(|t| t.loc.folder() == Some(p.as_path())) {
+                first.get_or_insert(i);
+                continue;
+            }
+            let mut t = Tab::new(Location::Folder(p.clone()));
+            t.reload(&ctx);
+            self.tabs.push(t);
+            first.get_or_insert(self.tabs.len() - 1);
+        }
+        if self.tabs.is_empty() {
+            let mut t = Tab::new(Location::Computer);
+            t.reload(&ctx);
+            self.tabs.push(t);
+        }
+        self.active = first.unwrap_or(0).min(self.tabs.len() - 1);
+    }
+
+    fn side_item_actions(&mut self, r: &egui::Response, p: &Path) {
+        if r.clicked() {
+            self.actions.push(Action::Open(p.to_path_buf()));
+        }
+        if r.middle_clicked() {
+            self.actions.push(Action::OpenNewTab(p.to_path_buf()));
+        }
+        if let Some(paths) = r.dnd_release_payload::<crate::browser::DragFiles>() {
+            let copy = r.ctx.input(|i| i.modifiers.ctrl);
+            self.actions.push(Action::DropOn { target: p.to_path_buf(), paths: paths.0.clone(), copy });
+        }
+        let p2 = p.to_path_buf();
+        r.context_menu(|ui| {
+            if ui.button("Open in new tab").clicked() {
+                self.actions.push(Action::OpenNewTab(p2.clone()));
+                ui.close_menu();
+            }
+            if ui.button("What's using space here").clicked() {
+                self.actions.push(Action::Analyze(p2.clone()));
+                ui.close_menu();
+            }
+            if ui.button("Properties").clicked() {
+                self.actions.push(Action::Properties(vec![p2.clone()]));
+                ui.close_menu();
+            }
+        });
+    }
+
+    fn status_bar(&mut self, ui: &mut egui::Ui) {
+        let th = self.theme;
+        ui.horizontal(|ui| {
+            let t = self.tab_ref();
+            let n = t.visible.len();
+            let sel = t.selected_entries();
+            let mut parts = vec![format!("{n} item{}", if n == 1 { "" } else { "s" })];
+            if !sel.is_empty() {
+                let bytes: u64 = sel.iter().filter(|e| !e.is_dir).map(|e| e.size).sum();
+                let files = sel.iter().filter(|e| !e.is_dir).count();
+                let mut s = format!("{} selected", sel.len());
+                if files > 0 {
+                    s.push_str(&format!("  ·  {}", human_size(bytes)));
+                }
+                parts.push(s);
+            }
+            if let Some(s) = &t.search {
+                let done = s.done.load(std::sync::atomic::Ordering::Relaxed);
+                let o = std::sync::atomic::Ordering::Relaxed;
+                parts.push(if done {
+                    let capped = if s.capped.load(o) { format!(" (first {})", crate::search::MAX_RESULTS) } else { String::new() };
+                    format!("searched {} items in {:.2} s{capped}", s.scanned.load(o), s.took_ms.load(o) as f64 / 1000.0)
+                } else {
+                    format!("searching… {} looked at", s.scanned.load(o))
+                });
+            }
+            ui.label(RichText::new(parts.join("     ")).color(th.text_weak).small());
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                App::update_status(th, ui, &ui.ctx().clone());
+                if let Some(dir) = t.loc.folder() {
+                    if let Some(d) = self.drives.iter().filter(|d| dir.starts_with(&d.mount)).max_by_key(|d| d.mount.as_os_str().len()) {
+                        ui.label(RichText::new(format!("{} free of {}", human_size(d.free), human_size(d.total))).color(th.text_faint).small());
+                    }
+                }
+                for j in self.jobs.clone() {
+                    let f = j.fraction();
+                    let cur = j.current.lock().unwrap().clone();
+                    if ui.small_button("Cancel").clicked() {
+                        j.request_cancel();
+                    }
+                    ui.add(egui::ProgressBar::new(f).desired_width(140.0).desired_height(8.0).corner_radius(4.0));
+                    ui.label(RichText::new(format!("{} {}", j.kind.verb(), truncate(&cur, 36))).color(th.text_weak).small());
+                    ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
+                }
+            });
+        });
+    }
+
+    fn dialogs(&mut self, ctx: &egui::Context) {
+        let th = self.theme;
+        // A copy/move hit an existing name: ask, as Explorer does.
+        if let Some(j) = self.jobs.iter().find(|j| j.pending_conflict().is_some()).cloned() {
+            let (src, dst) = j.pending_conflict().unwrap();
+            modal(ctx, &th, "conflict", |ui| {
+                ui.heading("Replace or skip?");
+                ui.add_space(6.0);
+                let name = dst.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                let folder = dst.parent().map(|p| p.display().to_string()).unwrap_or_default();
+                ui.label(format!("The destination already has an item named \"{name}\"."));
+                ui.label(RichText::new(folder).color(th.text_weak).small());
+                ui.add_space(4.0);
+                let info = |p: &Path| Entry::from_path(p).map(|e| format!("{} · {}", if e.is_dir { "folder".into() } else { human_size(e.size) }, entries::human_time(e.modified))).unwrap_or_default();
+                ui.label(RichText::new(format!("New:       {}", info(&src))).small());
+                ui.label(RichText::new(format!("Existing:  {}", info(&dst))).small());
+                ui.add_space(8.0);
+                let mut all = ui.ctx().data_mut(|d| *d.get_temp_mut_or(egui::Id::new("conflict-all"), false));
+                ui.checkbox(&mut all, "Do this for all remaining conflicts");
+                ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("conflict-all"), all));
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if ui.add(egui::Button::new(RichText::new("Replace").color(Color32::WHITE)).fill(th.accent)).clicked() {
+                        j.answer(Conflict::Replace, all);
+                    }
+                    if ui.button("Keep both").clicked() {
+                        j.answer(Conflict::KeepBoth, all);
+                    }
+                    if ui.button("Skip").clicked() {
+                        j.answer(Conflict::Skip, all);
+                    }
+                    if ui.button("Cancel").clicked() {
+                        j.request_cancel();
+                    }
+                });
+            });
+        }
+        if let Some(c) = &self.confirm {
+            let mut close = false;
+            let mut go = false;
+            let (title, body) = match c {
+                Confirm::DeleteForever(p) => (
+                    "Delete permanently?".to_string(),
+                    if p.len() == 1 {
+                        format!("\"{}\" will be deleted. It won't go to the Recycle Bin, and this can't be undone.", p[0].file_name().map(|n| n.to_string_lossy()).unwrap_or_default())
+                    } else {
+                        format!("{} items will be deleted. They won't go to the Recycle Bin, and this can't be undone.", p.len())
+                    },
+                ),
+                Confirm::EmptyBin => ("Empty the Recycle Bin?".to_string(), "Everything in it will be deleted for good.".to_string()),
+            };
+            modal(ctx, &th, "confirm", |ui| {
+                ui.heading(title);
+                ui.add_space(6.0);
+                ui.label(body);
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    if ui.add(egui::Button::new(RichText::new("Delete").color(Color32::WHITE)).fill(th.danger)).clicked() {
+                        go = true;
+                    }
+                    if ui.button("Cancel").clicked() || ui.input(|i| i.key_pressed(Key::Escape)) {
+                        close = true;
+                    }
+                });
+            });
+            if go {
+                match self.confirm.take() {
+                    Some(Confirm::DeleteForever(p)) => {
+                        self.hover_stop_if_in(&p);
+                        self.jobs.push(fileops::start(OpKind::Delete, p, None));
+                    }
+                    Some(Confirm::EmptyBin) => match fileops::empty_recycle_bin() {
+                        Ok(()) => {
+                            self.toast("Recycle Bin emptied");
+                            self.space.recycle = None;
+                        }
+                        Err(e) => self.toast(format!("{e:#}")),
+                    },
+                    None => {}
+                }
+            } else if close {
+                self.confirm = None;
+            }
+        }
+        // Toasts, bottom center.
+        if !self.toasts.is_empty() {
+            let mut undo_clicked = false;
+            egui::Area::new(egui::Id::new("toasts")).anchor(egui::Align2::CENTER_BOTTOM, vec2(0.0, -44.0)).order(egui::Order::Foreground).show(ctx, |ui| {
+                for t in &self.toasts {
+                    egui::Frame::new().fill(if th.dark { Color32::from_rgb(58, 58, 62) } else { Color32::from_rgb(40, 40, 44) }).corner_radius(10).inner_margin(egui::Margin::symmetric(14, 9)).show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(&t.text).color(Color32::WHITE));
+                            if t.undo && ui.add(egui::Button::new(RichText::new("Undo").color(th.accent)).frame(false)).clicked() {
+                                undo_clicked = true;
+                            }
+                        });
+                    });
+                    ui.add_space(4.0);
+                }
+            });
+            if undo_clicked {
+                self.toasts.retain(|t| !t.undo);
+                self.actions.push(Action::Undo);
+            }
+        }
+    }
+}
+
+fn egui_extras_install(_ctx: &egui::Context) {}
+
+pub fn truncate(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        s.to_string()
+    } else {
+        let mut t: String = s.chars().take(max.saturating_sub(1)).collect();
+        t.push('…');
+        t
+    }
+}
+
+fn ctx_copy_mcp(ctx: &egui::Context) {
+    ctx.copy_text(crate::claude::mcp_add_command());
+}
+
+pub fn library_title(k: entries::Kind) -> &'static str {
+    match k {
+        entries::Kind::Video => "All videos",
+        entries::Kind::Audio => "All music",
+        entries::Kind::Image => "All pictures",
+        entries::Kind::Document => "All documents",
+        _ => "All files",
+    }
+}
+
+/// Dragging a pinned folder (by index) in the sidebar, to reorder it or drop it on a group.
+#[derive(Clone, Copy)]
+struct SideDrag(usize);
+
+fn section(ui: &mut egui::Ui, th: &Theme, title: &str) {
+    ui.add_space(2.0);
+    ui.label(RichText::new(title).color(th.text_faint).size(11.5).strong());
+    ui.add_space(1.0);
+}
+
+fn side_item(ui: &mut egui::Ui, th: &Theme, icon: Icon, label: &str, on: bool, bar: Option<f32>) -> egui::Response {
+    let h = if bar.is_some() { 40.0 } else { 28.0 };
+    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), h), Sense::click_and_drag());
+    let drop_hover = resp.dnd_hover_payload::<crate::browser::DragFiles>().is_some() || resp.dnd_hover_payload::<SideDrag>().is_some();
+    if on || resp.hovered() || drop_hover {
+        ui.painter().rect_filled(rect, CornerRadius::same(7), if on || drop_hover { th.selected } else { th.hover });
+    }
+    let ir = egui::Rect::from_min_size(rect.min + vec2(8.0, 6.0), vec2(16.0, 16.0));
+    icons::paint(ui.painter(), ir, icon, if on { th.accent } else { th.text_weak });
+    ui.painter().text(egui::pos2(rect.left() + 32.0, rect.top() + 14.0), egui::Align2::LEFT_CENTER, truncate(label, 24), egui::FontId::proportional(13.0), th.text);
+    if let Some(f) = bar {
+        let br = egui::Rect::from_min_size(egui::pos2(rect.left() + 32.0, rect.top() + 26.0), vec2(rect.width() - 44.0, 5.0));
+        ui.painter().rect_filled(br, CornerRadius::same(3), th.line);
+        let col = if f > 0.9 { th.danger } else if f > 0.75 { th.warn } else { th.accent };
+        ui.painter().rect_filled(egui::Rect::from_min_size(br.min, vec2(br.width() * f.clamp(0.0, 1.0), br.height())), CornerRadius::same(3), col);
+    }
+    resp
+}
+
+pub fn modal(ctx: &egui::Context, th: &Theme, id: &str, add: impl FnOnce(&mut egui::Ui)) {
+    // Dim everything behind.
+    let screen = ctx.screen_rect();
+    egui::Area::new(egui::Id::new((id, "dim"))).order(egui::Order::Middle).fixed_pos(screen.min).show(ctx, |ui| {
+        let (r, _) = ui.allocate_exact_size(screen.size(), Sense::click());
+        ui.painter().rect_filled(r, CornerRadius::ZERO, Color32::from_black_alpha(90));
+    });
+    egui::Window::new(id)
+        .title_bar(false)
+        .resizable(false)
+        .collapsible(false)
+        .anchor(egui::Align2::CENTER_CENTER, vec2(0.0, -40.0))
+        .order(egui::Order::Foreground)
+        .frame(egui::Frame::window(&ctx.style()).inner_margin(20).fill(th.card))
+        .show(ctx, |ui| {
+            ui.set_max_width(440.0);
+            add(ui);
+        });
+}
+
+impl eframe::App for App {
+    fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        self.now = ctx.input(|i| i.time);
+        if self.hwnd == 0 {
+            self.hwnd = App::hwnd_from(frame);
+        }
+        self.feedback.load();
+        self.poll(ctx);
+        self.players(frame);
+        let th = self.theme;
+
+        egui::TopBottomPanel::top("menubar").frame(egui::Frame::new().fill(th.sidebar).inner_margin(egui::Margin { left: 6, right: 6, top: 2, bottom: 0 })).show(ctx, |ui| {
+            self.menu_bar(ui, ctx);
+        });
+        egui::TopBottomPanel::top("tabs").frame(egui::Frame::new().fill(th.sidebar).inner_margin(egui::Margin { left: 8, right: 8, top: 6, bottom: 0 })).show(ctx, |ui| {
+            self.tab_strip(ui, ctx);
+        });
+        egui::TopBottomPanel::top("toolbar").frame(egui::Frame::new().fill(th.bg).inner_margin(egui::Margin::symmetric(8, 7))).show(ctx, |ui| {
+            self.toolbar(ui, ctx);
+        });
+        egui::TopBottomPanel::bottom("status").frame(egui::Frame::new().fill(th.bg).inner_margin(egui::Margin::symmetric(12, 4)).stroke(Stroke::new(1.0_f32, th.line))).show(ctx, |ui| {
+            self.status_bar(ui);
+        });
+        let side = egui::SidePanel::left("sidebar")
+            .resizable(true)
+            .default_width(self.settings.sidebar_width)
+            .width_range(150.0..=360.0)
+            .frame(egui::Frame::new().fill(th.sidebar).inner_margin(egui::Margin::symmetric(8, 4)))
+            .show(ctx, |ui| self.sidebar(ui));
+        let sw = side.response.rect.width();
+        if (sw - self.settings.sidebar_width).abs() > 1.0 {
+            self.settings.sidebar_width = sw;
+            self.save_soon();
+        }
+        let files_view = self.tab_ref().view == TabView::Files;
+        if self.settings.preview_pane && files_view {
+            let pane = egui::SidePanel::right("pane")
+                .resizable(true)
+                .default_width(self.settings.pane_width)
+                .width_range(240.0..=640.0)
+                .frame(egui::Frame::new().fill(th.panel).inner_margin(egui::Margin::same(14)))
+                .show(ctx, |ui| self.preview_pane(ui, ctx));
+            let pw = pane.response.rect.width();
+            if (pw - self.settings.pane_width).abs() > 1.0 {
+                self.settings.pane_width = pw;
+                self.save_soon();
+            }
+        } else if let Some(p) = &mut self.pane_player {
+            p.stop();
+        }
+        egui::CentralPanel::default().frame(egui::Frame::new().fill(th.bg).inner_margin(egui::Margin { left: 10, right: 4, top: 4, bottom: 0 })).show(ctx, |ui| {
+            if files_view {
+                self.files_view(ui, ctx);
+            } else {
+                self.space_view(ui, ctx);
+            }
+        });
+        self.info_card(ctx);
+        self.fallback_menu(ctx);
+        self.tag_picker(ctx);
+        self.dialogs(ctx);
+        self.help_windows(ctx);
+        let about = format!(
+            "sift {} on {} {}; video previews {}",
+            env!("CARGO_PKG_VERSION"),
+            std::env::consts::OS,
+            std::env::consts::ARCH,
+            if self.hover.is_some() { "on" } else { "off (libmpv missing)" }
+        );
+        let location = self.tab_ref().loc.folder().map(|p| p.display().to_string()).unwrap_or_default();
+        match self.feedback.show(ctx, &th, &about, &location, self.now) {
+            Some(crate::feedback::Out::Reveal(p)) => {
+                if shell::reveal_in_system(&p).is_err() {
+                    let _ = shell::open(p.parent().unwrap_or(&p));
+                }
+            }
+            Some(crate::feedback::Out::Url(u)) => {
+                if let Err(e) = shell::open(Path::new(&u)) {
+                    self.toast(format!("{e:#}"));
+                }
+            }
+            None => {}
+        }
+        self.feedback.tick(self.now);
+        self.keyboard(ctx);
+        self.settle_hover(ctx);
+        // Files dropped onto the window from other apps: copy them here.
+        let dropped: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().filter_map(|f| f.path.clone()).collect());
+        if !dropped.is_empty() {
+            if let Some(dir) = self.current_dir() {
+                self.jobs.push(fileops::start(OpKind::Copy, dropped, Some(dir)));
+            }
+        }
+        for a in std::mem::take(&mut self.actions) {
+            self.apply(a, ctx);
+        }
+        crate::surface::end_frame(frame.gl().map(|g| &**g));
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.settings.tabs = self.tabs.iter().filter_map(|t| t.loc.folder().map(Path::to_path_buf)).collect();
+        self.settings.save();
+        self.feedback.save();
+        // A ready update installs now (a helper waits for sift to exit).
+        crate::update::on_exit(self.settings.auto_update);
+        // Players' GL objects go with the context; drop mpv cleanly.
+        if let Some(p) = &mut self.hover {
+            p.stop();
+        }
+        if let Some(p) = &mut self.pane_player {
+            p.stop();
+        }
+    }
+}

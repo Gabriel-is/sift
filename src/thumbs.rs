@@ -1,0 +1,224 @@
+//! Thumbnails, made on a few worker threads and uploaded as egui textures.
+//!
+//! Windows: Explorer's own thumbnails and icons (so PDFs, Office files,
+//! fonts, apps... all look the way they do in Explorer). Elsewhere: images
+//! decoded with the `image` crate and video frames from ffmpeg, if installed.
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::SystemTime;
+
+use eframe::egui::{self, ColorImage, TextureHandle, TextureOptions};
+
+use crate::entries::{Kind, DECODABLE_IMAGE_EXT};
+
+/// Thumbnails are made at this many pixels on their long side; tiles scale them.
+pub const THUMB_PX: u32 = 256;
+const WORKERS: usize = 4;
+const MAX_TEXTURES: usize = 1500;
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct Key {
+    path: PathBuf,
+    modified: Option<SystemTime>,
+}
+
+struct Request {
+    key: Key,
+    kind: Kind,
+    ext: String,
+}
+
+struct Done {
+    key: Key,
+    image: Option<ColorImage>,
+    duration: Option<f64>,
+}
+
+struct Queue {
+    items: Mutex<VecDeque<Request>>,
+    cv: Condvar,
+}
+
+pub struct Thumbs {
+    queue: Arc<Queue>,
+    rx: Receiver<Done>,
+    textures: HashMap<Key, Option<TextureHandle>>,
+    durations: HashMap<PathBuf, f64>,
+    pending: HashSet<Key>,
+    /// Use order, oldest first, for evicting textures.
+    order: VecDeque<Key>,
+    pub ffmpeg: Option<PathBuf>,
+}
+
+impl Thumbs {
+    pub fn new(ctx: &egui::Context) -> Thumbs {
+        let queue = Arc::new(Queue { items: Mutex::new(VecDeque::new()), cv: Condvar::new() });
+        let (tx, rx) = channel();
+        let ffmpeg = find_ffmpeg();
+        for i in 0..WORKERS {
+            let q = queue.clone();
+            let tx: Sender<Done> = tx.clone();
+            let ctx = ctx.clone();
+            let ff = ffmpeg.clone();
+            std::thread::Builder::new()
+                .name(format!("sift-thumb-{i}"))
+                .spawn(move || {
+                    crate::shell::init_thread();
+                    loop {
+                        let req = {
+                            let mut items = q.items.lock().unwrap();
+                            loop {
+                                // Newest requests first: what's on screen now.
+                                if let Some(r) = items.pop_back() {
+                                    break r;
+                                }
+                                items = q.cv.wait(items).unwrap();
+                            }
+                        };
+                        let image = make(&req, ff.as_deref());
+                        let duration = if req.kind == Kind::Video { crate::shell::media_duration(&req.key.path) } else { None };
+                        if tx.send(Done { key: req.key, image, duration }).is_err() {
+                            return;
+                        }
+                        ctx.request_repaint();
+                    }
+                })
+                .expect("spawn thumbnail worker");
+        }
+        Thumbs { queue, rx, textures: HashMap::new(), durations: HashMap::new(), pending: HashSet::new(), order: VecDeque::new(), ffmpeg }
+    }
+
+    /// Whether thumbnails can be made for this kind of file at all (others
+    /// just show their drawn icon).
+    pub fn can_make(&self, kind: Kind, ext: &str) -> bool {
+        if cfg!(windows) {
+            return true;
+        }
+        match kind {
+            Kind::Image => DECODABLE_IMAGE_EXT.contains(&ext),
+            Kind::Video => self.ffmpeg.is_some(),
+            _ => false,
+        }
+    }
+
+    /// Take finished thumbnails and upload them. Call once per frame.
+    pub fn poll(&mut self, ctx: &egui::Context) {
+        for _ in 0..24 {
+            let Ok(d) = self.rx.try_recv() else { break };
+            self.pending.remove(&d.key);
+            if let Some(s) = d.duration {
+                self.durations.insert(d.key.path.clone(), s);
+            }
+            let tex = d.image.map(|img| ctx.load_texture(format!("thumb:{}", d.key.path.display()), img, TextureOptions::LINEAR));
+            self.order.push_back(d.key.clone());
+            self.textures.insert(d.key, tex);
+        }
+        while self.textures.len() > MAX_TEXTURES {
+            let Some(k) = self.order.pop_front() else { break };
+            self.textures.remove(&k);
+        }
+    }
+
+    /// The thumbnail if ready; otherwise queue it (once) and return None.
+    pub fn get(&mut self, path: &Path, modified: Option<SystemTime>, kind: Kind, ext: &str) -> Option<&TextureHandle> {
+        let key = Key { path: path.to_path_buf(), modified };
+        if self.textures.contains_key(&key) {
+            return self.textures.get(&key).and_then(|t| t.as_ref());
+        }
+        if !self.pending.contains(&key) && self.can_make(kind, ext) {
+            self.pending.insert(key.clone());
+            let mut items = self.queue.items.lock().unwrap();
+            items.push_back(Request { key, kind, ext: ext.to_string() });
+            // Don't let a fast scroll pile up thousands of stale requests.
+            while items.len() > 400 {
+                if let Some(old) = items.pop_front() {
+                    self.pending.remove(&old.key);
+                }
+            }
+            self.queue.cv.notify_one();
+        }
+        None
+    }
+
+    pub fn duration(&self, path: &Path) -> Option<f64> {
+        self.durations.get(path).copied()
+    }
+
+    pub fn set_duration(&mut self, path: &Path, secs: f64) {
+        self.durations.insert(path.to_path_buf(), secs);
+    }
+
+    /// Forget a file's thumbnail (it changed or was renamed).
+    pub fn forget(&mut self, path: &Path) {
+        self.textures.retain(|k, _| k.path != path);
+    }
+}
+
+fn make(req: &Request, ffmpeg: Option<&Path>) -> Option<ColorImage> {
+    let path = &req.key.path;
+    if let Some((w, h, px, premul)) = crate::shell::thumbnail(path, THUMB_PX) {
+        let size = [w as usize, h as usize];
+        return Some(if premul { ColorImage::from_rgba_premultiplied(size, &px) } else { ColorImage::from_rgba_unmultiplied(size, &px) });
+    }
+    match req.kind {
+        Kind::Image if DECODABLE_IMAGE_EXT.contains(&req.ext.as_str()) => decode_image(path, THUMB_PX),
+        Kind::Video => ffmpeg.and_then(|ff| video_frame(ff, path)),
+        _ => None,
+    }
+}
+
+pub fn decode_image(path: &Path, px: u32) -> Option<ColorImage> {
+    let img = image::ImageReader::open(path).ok()?.with_guessed_format().ok()?.decode().ok()?;
+    let img = if img.width() > px || img.height() > px { img.thumbnail(px, px) } else { img };
+    let rgba = img.to_rgba8();
+    Some(ColorImage::from_rgba_unmultiplied([rgba.width() as usize, rgba.height() as usize], rgba.as_raw()))
+}
+
+/// Full-size-ish image for the preview pane (long side up to `px`).
+pub fn load_preview_image(path: &Path, px: u32) -> Option<ColorImage> {
+    decode_image(path, px).or_else(|| crate::shell::thumbnail(path, px).map(|(w, h, p, pm)| {
+        if pm { ColorImage::from_rgba_premultiplied([w as usize, h as usize], &p) } else { ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &p) }
+    }))
+}
+
+fn video_frame(ffmpeg: &Path, path: &Path) -> Option<ColorImage> {
+    // A frame a little way in (the first is often black), scaled down.
+    let out = std::process::Command::new(ffmpeg)
+        .args(["-v", "error", "-ss", "8", "-i"])
+        .arg(path)
+        .args(["-frames:v", "1", "-vf", &format!("scale={THUMB_PX}:-2"), "-f", "image2pipe", "-vcodec", "png", "-"])
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    let bytes = if out.stdout.is_empty() {
+        // Shorter than 8 s: take the first frame.
+        std::process::Command::new(ffmpeg)
+            .args(["-v", "error", "-i"])
+            .arg(path)
+            .args(["-frames:v", "1", "-vf", &format!("scale={THUMB_PX}:-2"), "-f", "image2pipe", "-vcodec", "png", "-"])
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .output()
+            .ok()?
+            .stdout
+    } else {
+        out.stdout
+    };
+    let img = image::load_from_memory(&bytes).ok()?.to_rgba8();
+    Some(ColorImage::from_rgba_unmultiplied([img.width() as usize, img.height() as usize], img.as_raw()))
+}
+
+fn find_ffmpeg() -> Option<PathBuf> {
+    let exe = if cfg!(windows) { "ffmpeg.exe" } else { "ffmpeg" };
+    let mut dirs: Vec<PathBuf> = std::env::var_os("PATH").map(|p| std::env::split_paths(&p).collect()).unwrap_or_default();
+    if let Ok(me) = std::env::current_exe() {
+        if let Some(d) = me.parent() {
+            dirs.insert(0, d.to_path_buf());
+        }
+    }
+    dirs.into_iter().map(|d| d.join(exe)).find(|p| p.is_file())
+}
