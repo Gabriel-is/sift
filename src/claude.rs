@@ -102,6 +102,13 @@ pub fn mcp_add_command() -> String {
     format!("claude mcp add trees -- \"{exe}\" --mcp")
 }
 
+/// The same server for any other MCP client (Claude Desktop's
+/// claude_desktop_config.json and most others read this shape).
+pub fn mcp_config_json() -> String {
+    let exe = std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_else(|_| "trees".into());
+    serde_json::to_string_pretty(&serde_json::json!({"mcpServers": {"trees": {"command": exe, "args": ["--mcp"]}}})).unwrap_or_default()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -118,5 +125,13 @@ mod tests {
         assert!(q.contains("weird") && q.contains("duplicate") && q.contains("safe to delete"));
         assert!(web_url(&q).starts_with("https://claude.ai/new?q=I%27m%20looking"));
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn mcp_config_names_the_exe() {
+        let j: serde_json::Value = serde_json::from_str(&mcp_config_json()).unwrap();
+        assert_eq!(j["mcpServers"]["trees"]["args"][0], "--mcp");
+        assert!(!j["mcpServers"]["trees"]["command"].as_str().unwrap().is_empty());
+        assert!(mcp_add_command().ends_with("--mcp"));
     }
 }

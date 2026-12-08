@@ -317,7 +317,11 @@ impl App {
                 }
                 if item(ui, true, "Connect trees to Claude (MCP)…", "") {
                     ctx_copy_mcp(ui.ctx());
-                    self.toast("Copied. Paste it in a terminal: Claude Code can then use trees' search and disk tools.");
+                    self.toast("Copied. Paste it in a terminal: Claude Code then gets trees' search and analyses (read-only).");
+                }
+                if item(ui, true, "Copy MCP config for other clients", "") {
+                    ui.ctx().copy_text(crate::claude::mcp_config_json());
+                    self.toast("Copied: paste it into Claude Desktop's or another MCP client's config.");
                 }
                 ui.separator();
                 if item(ui, true, &format!("Check for updates (this is {})", crate::update::current()), "") {

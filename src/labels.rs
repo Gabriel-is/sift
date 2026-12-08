@@ -223,8 +223,47 @@ impl Labels {
         Ok(Labels { conn, read_only: false })
     }
 
+    /// Open the db at `path` strictly read-only (for `trees --mcp`): never
+    /// creates or migrates it. None when there's no db yet.
+    pub fn open_read_only(path: &Path) -> Result<Option<Self>> {
+        if !path.is_file() {
+            return Ok(None);
+        }
+        let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX)?;
+        conn.busy_timeout(std::time::Duration::from_millis(8000))?;
+        Ok(Some(Labels { conn, read_only: true }))
+    }
+
     pub fn read_only(&self) -> bool {
         self.read_only
+    }
+
+    /// Files and folders on disk now carrying tag `id` (folders are tagged by path).
+    pub fn files_with_tag(&self, id: i64) -> Vec<PathBuf> {
+        let mut v = self.existing_files(&self.hashes_with_tag(id).unwrap_or_default());
+        for p in self.paths_with_tag(id).unwrap_or_default() {
+            if let Some(r) = real_path(Path::new(&p)) {
+                if !v.contains(&r) {
+                    v.push(r);
+                }
+            }
+        }
+        v
+    }
+
+    pub fn files_with_person(&self, id: i64) -> Vec<PathBuf> {
+        self.existing_files(&self.hashes_with_person(id).unwrap_or_default())
+    }
+
+    pub fn favorite_files(&self) -> Vec<PathBuf> {
+        self.existing_files(&self.favorite_hashes().unwrap_or_default())
+    }
+
+    /// The tag called `name`: exact (folded) first, else the first that starts with it.
+    pub fn find_tag(&self, name: &str) -> Option<Tag> {
+        let want = fold(name);
+        let tags = self.tags().ok()?;
+        tags.iter().find(|t| fold(&t.name) == want).or_else(|| tags.iter().find(|t| fold(&t.name).starts_with(&want))).cloned()
     }
 
     fn writable(&self) -> Result<()> {

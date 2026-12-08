@@ -26,9 +26,16 @@ Open with, search, drag and drop with Explorer) and adds:
   a group ("Work", "Videos") and reopen them all with one click.
 - **Claude**: right-click → Ask Claude about this opens a Claude session
   already told what the file is (Claude Code in that folder if installed,
-  else claude.ai). `trees --mcp` is an MCP server, so Claude can use trees'
-  search and disk analysis: `claude mcp add trees -- "C:\path\to\trees.exe" --mcp`
-  (Tools → Connect trees to Claude copies that line).
+  else claude.ai). `trees --mcp` is a read-only MCP server that works with
+  any MCP client, Claude first: search with filter tokens, folder summaries,
+  tree maps, disk usage and cleanup ideas, compression estimates, and your
+  tags and favourites. `claude mcp add trees -- "C:\path\to\trees.exe" --mcp`
+  (Tools → Connect trees to Claude copies that line; Tools → Copy MCP config
+  for other clients copies the `mcpServers` JSON).
+- **Copy for agents**: every analysis (insights cards, tree map, space
+  summary, cleanup ideas, search results, compression estimates) has Copy
+  (readable text) and Copy for agents (JSON: `kind`, `path`, `generated`,
+  `trees_version`, `data`), the same formats the MCP tools answer in.
 - **Install and updates**: `trees-X.Y.Z-windows-x64-setup.exe` installs per
   user (no admin), adds Start menu, "Open in trees" on folders, and an
   optional desktop icon. Installed copies check GitHub releases, download
@@ -77,7 +84,9 @@ thumbnails there yet); Windows is the target.
 | `src/thumbs.rs` | thumbnail workers and cache |
 | `src/space/` | disk scan, categories, history, cleanup tips, their screens |
 | `src/search.rs` | parallel walk + in-memory name index behind search and libraries |
-| `src/mcp.rs` | `trees --mcp`: MCP server (search, folders, file info, disk usage) |
+| `src/mcp.rs` | `trees --mcp`: read-only MCP server (search, folders, analyses, labels) |
+| `src/agentcopy.rs` | Copy / Copy for agents formats for every analysis |
+| `src/eggs.rs` | Easter egg themes (type `theme:` secrets in search) |
 | `src/claude.rs` | Ask Claude about this |
 | `src/theme.rs` | themes and skins |
 | `src/feedback.rs` | the Test & feedback window |

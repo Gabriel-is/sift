@@ -100,7 +100,7 @@ pub const CHECKLIST: &[(&str, &[(&str, &str)])] = &[
         ("cols", "Details view: right-click the header to turn on Items, Subfolders, Newest inside and Type mix; folder sizes fill the Size column; clicking those headers sorts by them"),
         ("insights", "With nothing selected, the right pane shows the folder you're in: size, a type ring (by size / by count), activity, biggest items (click to go there), recent changes"),
         ("insightslive", "Add or delete a file in the open folder from another app: \"Just now\" in the insights updates by itself"),
-        ("insightscopy", "Each insights card has Copy (text) and JSON (for an agent); both paste something sensible"),
+        ("insightscopy", "Each insights card has Copy (readable text) and Copy for agents (JSON); both paste something sensible"),
         ("insightstoggle", "Ctrl+I or View → Folder insights turns the panel off and on; it stays that way after a restart"),
         ("foldercpu", "Browsing a big drive with faces on stays smooth and CPU stays low; scrolling fast doesn't pile up work"),
     ]),
@@ -117,7 +117,7 @@ pub const CHECKLIST: &[(&str, &[(&str, &str)])] = &[
         ("subtree", "Right-click a folder → Open whole subtree: a new tab with every file below it; the box filters it, columns sort it, the folder chips narrow it"),
         ("analyze", "Right-click a folder → Analyze opens What's using space for that folder"),
         ("compress", "Right-click files or a folder → Compression estimate: a small window estimates the saving (video, photos and archives are skipped); Cancel and closing stop it"),
-        ("compresscard", "The insights panel and the tree map's side panel have a Compression estimate with Estimate, Copy and JSON"),
+        ("compresscard", "The insights panel and the tree map's side panel have a Compression estimate with Estimate, Copy and Copy for agents"),
     ]),
     ("Tags (shared with scrub)", &[
         ("tagpicker", "Right-click a file → Tags…: type a new tag and press Enter, or tick an existing one. Works on many files at once"),
@@ -128,6 +128,16 @@ pub const CHECKLIST: &[(&str, &[(&str, &str)])] = &[
     ("Claude", &[
         ("askclaude", "Right-click a file → Ask Claude about this: a Claude chat opens, already told what the file is"),
         ("mcp", "Tools → Connect trees to Claude (MCP), paste the command in a terminal: Claude Code can then search your files"),
+        ("mcpanalysis", "With trees connected, ask Claude to sum up a folder, show its tree map, what's using space, a compression estimate and your tags: it answers from trees (folder_summary, tree_map, disk_usage, compression_estimate, labels) and changes nothing"),
+        ("agentcopies", "Copy and Copy for agents sit in the same place everywhere analysis shows: insights cards, the tree map panel, the space summary, Get space back, search results (status bar) and compression estimates"),
+        ("agentjson", "Copy for agents pastes JSON with kind, path, generated, trees_version and data; Copy pastes tidy text with a heading and bullets"),
+    ]),
+    ("Easter eggs", &[
+        ("eggwin98", "Type theme:win98 in the search box: teal and grey, every folder a chunky yellow pixel folder, faces gone, a toast pokes fun, and the banner says what the folder hides"),
+        ("eggnoir", "theme:noir: black and white, folders are manila case files stamped CLASSIFIED in red"),
+        ("eggpixel", "theme:nes and theme:snes: 8-bit and 16-bit palettes with pixel folders"),
+        ("eggleave", "theme:off, Esc in an empty search box, or the banner's Back to the future all bring the normal theme back with faces"),
+        ("eggkept", "Restart trees while wearing one: it comes back; found ones are listed under View → Theme → Found"),
     ]),
     ("Install and updates", &[
         ("installer", "trees-…-setup.exe installs without asking for admin; trees is in the Start menu, and right-click a folder → Open in trees works"),

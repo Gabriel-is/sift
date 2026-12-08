@@ -114,19 +114,9 @@ impl LabelsUi {
     pub fn files_for(&self, q: &LabelQuery) -> Vec<PathBuf> {
         let Some(db) = &self.db else { return Vec::new() };
         match q {
-            LabelQuery::Tag(id, _) => {
-                let mut v = db.existing_files(&db.hashes_with_tag(*id).unwrap_or_default());
-                for p in db.paths_with_tag(*id).unwrap_or_default() {
-                    if let Some(r) = labels::real_path(Path::new(&p)) {
-                        if !v.contains(&r) {
-                            v.push(r);
-                        }
-                    }
-                }
-                v
-            }
-            LabelQuery::Person(id, _) => db.existing_files(&db.hashes_with_person(*id).unwrap_or_default()),
-            LabelQuery::Favorites => db.existing_files(&db.favorite_hashes().unwrap_or_default()),
+            LabelQuery::Tag(id, _) => db.files_with_tag(*id),
+            LabelQuery::Person(id, _) => db.files_with_person(*id),
+            LabelQuery::Favorites => db.favorite_files(),
         }
     }
 
