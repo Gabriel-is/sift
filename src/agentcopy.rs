@@ -502,10 +502,12 @@ pub fn buttons(ui: &mut egui::Ui, faint: Color32) -> Option<Which> {
         let rtl = ui.layout().prefer_right_to_left();
         let text = |ui: &mut egui::Ui| ui.add(egui::Button::new(RichText::new("Copy").small().color(faint)).frame(false)).on_hover_text("Copy as readable text").clicked();
         let agent = |ui: &mut egui::Ui| ui.add(egui::Button::new(RichText::new("Copy for agents").small().color(faint)).frame(false)).on_hover_text("Copy as JSON for Claude or another agent").clicked();
+        let dot = |ui: &mut egui::Ui| ui.label(RichText::new("·").small().color(faint));
         if rtl {
             if agent(ui) {
                 out = Some(Which::Agent);
             }
+            dot(ui);
             if text(ui) {
                 out = Some(Which::Text);
             }
@@ -513,6 +515,7 @@ pub fn buttons(ui: &mut egui::Ui, faint: Color32) -> Option<Which> {
             if text(ui) {
                 out = Some(Which::Text);
             }
+            dot(ui);
             if agent(ui) {
                 out = Some(Which::Agent);
             }
