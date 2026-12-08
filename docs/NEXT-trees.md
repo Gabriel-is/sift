@@ -20,6 +20,17 @@ Decided in chat. Build after the usage hold lifts (late Wed Dec 9).
   - Rules live in settings as path-prefix rules, kept small.
 - **Hover to peek.** Rest the mouse on a folder and its top items show without opening it.
 
+## The plain folder survives only as a joke (Easter egg themes)
+- Typing a magic word into search swaps every face back to a "classic" folder, styled after an era.
+- Each mode is there to make fun of a 45-year-old idea, not to be used. A dismissible banner says what the folder hid, for example "This folder is 412 GB. The old icon never told you that."
+- They are all original art inspired by an era. No copied Microsoft, Nintendo or Xerox icons, sounds or fonts, since those are trademarks and copyrighted.
+- `1981` / `xerox`: one-bit black-and-white desktop, where the folder icon began.
+- `98` / `beige`: late-90s beige bevels, teal background, chunky gray buttons.
+- `8bit`: NES-era chunky pixels and four colors.
+- `16bit`: SNES-era pixels, more colors, slightly less awful.
+- `classified` / `noir`: manila case files with CONFIDENTIAL stamps, a nod to scrub's detective Purrcy Tracy. Ask scrub main for Purrcy's style.
+- Leave by Esc, clearing search, or the banner's "Back to the future" button. Nothing is saved.
+
 ## List view columns
 Folder size, item count, newest change anywhere inside, and a type strip. Sortable.
 
