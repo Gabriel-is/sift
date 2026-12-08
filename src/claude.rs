@@ -110,9 +110,10 @@ mod tests {
     fn prompt_is_one_line_and_says_what_it_is() {
         let d = std::env::temp_dir().join(format!("sift-ask-{}", std::process::id()));
         std::fs::create_dir_all(&d).unwrap();
-        let f = d.join("weird \"thing\".bin");
+        // Windows forbids `"` in file names; there the prompt still has to survive quotes in the note.
+        let f = d.join(if cfg!(windows) { "weird 'thing'.bin" } else { "weird \"thing\".bin" });
         std::fs::write(&f, vec![0u8; 3000]).unwrap();
-        let q = prompt(std::slice::from_ref(&f), Some("sift lists it as a likely duplicate."));
+        let q = prompt(std::slice::from_ref(&f), Some("sift lists it as a \"likely\" duplicate."));
         assert!(!q.contains('"') && !q.contains('\n'));
         assert!(q.contains("weird") && q.contains("duplicate") && q.contains("safe to delete"));
         assert!(web_url(&q).starts_with("https://claude.ai/new?q=I%27m%20looking"));
