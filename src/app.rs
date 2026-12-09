@@ -20,8 +20,13 @@ use crate::tab::{Location, Tab, TabView};
 use crate::theme::Theme;
 use crate::thumbs::Thumbs;
 
+mod folders;
+pub use folders::shows_face;
 mod menubar;
+mod searchbox;
+mod sharing;
 mod tags;
+mod treemap;
 pub use tags::LabelQuery;
 
 pub enum Action {
@@ -65,11 +70,23 @@ pub enum Action {
     TagFiles { paths: Vec<PathBuf>, tag: i64 },
     Untag { paths: Vec<PathBuf>, tag: i64 },
     Toast(String),
+    /// The tree map of a folder.
+    TreeMap(PathBuf),
+    /// Every file below a folder, in one flat list (a new tab).
+    Subtree(PathBuf),
+    /// Estimate how much these would shrink compressed (a small window).
+    Compress(Vec<PathBuf>),
+    /// Copy a home-network share link for one file (share/).
+    ShareLink(PathBuf),
+    /// Offer one file to another trees on the home network (a device id).
+    SendTo { path: PathBuf, device: String },
 }
 
 pub enum Confirm {
     DeleteForever(Vec<PathBuf>),
     EmptyBin,
+    /// Recycle from the tree map: (paths, bytes).
+    Recycle(Vec<PathBuf>, u64),
 }
 
 pub struct InfoCard {
@@ -144,14 +161,36 @@ pub struct App {
     pub help: menubar::HelpWindows,
     pub img_tx: Sender<(PathBuf, Option<egui::ColorImage>)>,
     pub img_rx: Receiver<(PathBuf, Option<egui::ColorImage>)>,
+    /// Folder summaries for faces, peeks, columns and insights (folderinfo.rs).
+    pub folders: crate::folderinfo::FolderInfo,
+    pub fui: folders::FolderUi,
+    /// The search box (app/searchbox.rs).
+    pub sui: searchbox::SearchUi,
+    /// The tree map (app/treemap.rs).
+    pub tm: treemap::TreeMapUi,
+    /// Compression estimates this session, by what was estimated.
+    pub estimates: HashMap<Vec<PathBuf>, Arc<crate::compress::Job>>,
+    /// The estimate shown in the small window (right-click → Compression estimate).
+    pub est_window: Option<Vec<PathBuf>>,
+    /// Home-network sharing windows and prompts (app/sharing.rs).
+    pub share: sharing::ShareUi,
 }
 
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>, start: Option<PathBuf>) -> App {
         let settings = Settings::load();
-        let theme = Theme::named(&settings.theme, settings.dark);
+        let mut theme = Theme::named(&settings.theme, settings.dark);
         crate::theme::install_fonts(&cc.egui_ctx);
-        theme.apply(&cc.egui_ctx);
+        // An Easter egg theme worn last time (TREES_OPEN_VIEW=egg:<id> for captures).
+        let egg = std::env::var("TREES_OPEN_VIEW").ok().and_then(|v| v.strip_prefix("egg:").and_then(crate::eggs::Egg::from_id)).or_else(|| crate::eggs::Egg::from_id(&settings.egg));
+        crate::eggs::set_active(egg);
+        match egg {
+            Some(e) => {
+                theme = e.theme();
+                e.apply(&cc.egui_ctx);
+            }
+            None => theme.apply(&cc.egui_ctx),
+        }
         egui_extras_install(&cc.egui_ctx);
         let repaint = Box::new(cc.egui_ctx.clone());
         let rp = &*repaint as *const egui::Context as *mut std::ffi::c_void;
@@ -167,7 +206,7 @@ impl App {
                 Err(e) => mpv_error = Some(format!("{e:#}")),
             }
         } else {
-            mpv_error = Some("sift needs the OpenGL renderer for video previews".into());
+            mpv_error = Some("trees needs the OpenGL renderer for video previews".into());
         }
         let pane_player = if hover.is_some() {
             unsafe { Player::new(crate::gl_procs::cached_cb, std::ptr::null_mut(), rp, false) }.ok()
@@ -251,14 +290,49 @@ impl App {
             fallback: None,
             labels: Default::default(),
             scroll: (0.0, 0.0),
-            feedback: { let mut f = crate::feedback::FeedbackUi::default(); f.open = std::env::var_os("SIFT_OPEN_FEEDBACK").is_some(); f },
+            feedback: { let mut f = crate::feedback::FeedbackUi::default(); f.open = std::env::var_os("TREES_OPEN_FEEDBACK").is_some(); f },
             help: Default::default(),
             img_tx,
             img_rx,
+            folders: {
+                let c = cc.egui_ctx.clone();
+                crate::folderinfo::FolderInfo::new(Arc::new(move || c.request_repaint()))
+            },
+            fui: Default::default(),
+            sui: Default::default(),
+            tm: Default::default(),
+            estimates: HashMap::new(),
+            est_window: None,
+            share: Default::default(),
         };
+        // For captures and screenshots: open a view of the start folder
+        // (TREES_OPEN_VIEW=treemap, treemap-list, subtree, compress, shared-links, phone or search:<text>).
+        if let (Some(v), Some(dir)) = (std::env::var("TREES_OPEN_VIEW").ok(), app.current_dir()) {
+            match v.as_str() {
+                "treemap" => app.actions.push(Action::TreeMap(dir)),
+                // The same with the root's "+K more" open as a list.
+                "treemap-list" => {
+                    app.tm.root = Some(dir.clone());
+                    app.tm.need_fit = true;
+                    app.tm.listed.insert(Vec::new());
+                    app.actions.push(Action::TreeMap(dir));
+                }
+                "subtree" => app.actions.push(Action::Subtree(dir)),
+                "compress" => app.actions.push(Action::Compress(vec![dir])),
+                "shared-links" => app.share.links_open = true,
+                "phone" => app.share.phone_open = true,
+                _ => {
+                    if let Some(q) = v.strip_prefix("search:") {
+                        app.tab().filter = q.to_string();
+                        app.search_due = Some(0.0);
+                        app.focus_search = true;
+                    }
+                }
+            }
+        }
         // What the last update did (the helper leaves a note).
         if let Some(o) = crate::update::take_outcome() {
-            app.toast(if o.ok { format!("Updated to sift {}", o.version) } else { format!("The update to {} didn't install. {}", o.version, o.message) });
+            app.toast(if o.ok { format!("Updated to trees {}", o.version) } else { format!("The update to {} didn't install. {}", o.version, o.message) });
         }
         app
     }
@@ -338,6 +412,8 @@ impl App {
         while let Ok((p, n)) = self.size_rx.try_recv() {
             self.folder_sizes.insert(p, Some(n));
         }
+        let space = &self.space;
+        self.folders.poll(|p| folders::scan_facts(space, p));
         // Finished file operations: undo entry, select results, report errors.
         let mut finished = Vec::new();
         self.jobs.retain(|j| {
@@ -413,10 +489,10 @@ impl App {
             self.update_seen = st.phase.clone();
             let v = st.release.as_ref().map(|r| r.version.to_string()).unwrap_or_default();
             match &st.phase {
-                Phase::UpToDate if st.manual => self.toast(format!("sift {} is the newest version", update::current())),
+                Phase::UpToDate if st.manual => self.toast(format!("trees {} is the newest version", update::current())),
                 Phase::Failed(e) if st.manual => self.toast(format!("Couldn't check for updates: {e}")),
-                Phase::Available if st.manual && !update::can_install() => self.toast(format!("sift {v} is out: this copy came from a zip, so get it from the releases page")),
-                Phase::Ready => self.toast(format!("sift {v} is ready: it installs when you close sift")),
+                Phase::Available if st.manual && !update::can_install() => self.toast(format!("trees {v} is out: this copy came from a zip, so get it from the releases page")),
+                Phase::Ready => self.toast(format!("trees {v} is ready: it installs when you close trees")),
                 _ => {}
             }
         }
@@ -433,19 +509,19 @@ impl App {
         match st.phase {
             Phase::Ready => {
                 let b = egui::Button::new(RichText::new(format!("Restart to update to {v}")).color(Color32::WHITE).small()).fill(th.accent).corner_radius(10.0);
-                if ui.add(b).on_hover_text("Closes sift, installs the update and opens sift again").clicked() {
+                if ui.add(b).on_hover_text("Closes trees, installs the update and opens trees again").clicked() {
                     update::install_on_exit(true);
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 }
             }
             Phase::Available => {
                 let page = st.release.as_ref().map(|r| r.page.clone()).unwrap_or_else(|| update::RELEASES_PAGE.into());
-                if ui.add(egui::Label::new(RichText::new(format!("sift {v} is out")).color(th.accent).small()).sense(Sense::click())).on_hover_text(&page).clicked() {
+                if ui.add(egui::Label::new(RichText::new(format!("trees {v} is out")).color(th.accent).small()).sense(Sense::click())).on_hover_text(&page).clicked() {
                     let _ = shell::open(Path::new(&page));
                 }
             }
             Phase::Downloading(d, t) => {
-                ui.label(RichText::new(format!("Downloading sift {v}… {:.0}%", d as f64 * 100.0 / t.max(1) as f64)).color(th.text_faint).small());
+                ui.label(RichText::new(format!("Downloading trees {v}… {:.0}%", d as f64 * 100.0 / t.max(1) as f64)).color(th.text_faint).small());
             }
             _ => {}
         }
@@ -532,11 +608,24 @@ impl App {
                 if paths.is_empty() {
                     return;
                 }
-                match shell::context_menu(self.hwnd, &paths, extended) {
+                let devices: Vec<(String, String)> = crate::share::devices().into_iter().map(|d| (d.id, d.name)).collect();
+                let sharing = shell::ShareItems { on: self.settings.share_on, devices: devices.iter().map(|d| d.1.clone()).collect() };
+                match shell::context_menu(self.hwnd, &paths, extended, &sharing) {
+                    MenuOutcome::ShareLink => self.apply(Action::ShareLink(paths[0].clone()), ctx),
+                    MenuOutcome::SendTo(i) => {
+                        if let Some((id, _)) = devices.get(i) {
+                            self.apply(Action::SendTo { path: paths[0].clone(), device: id.clone() }, ctx);
+                        }
+                    }
+                    MenuOutcome::ShareOff => self.toast("Turn on Tools → Share on home network to send files to other computers"),
                     MenuOutcome::Rename => self.apply(Action::Rename(paths[0].clone()), ctx),
                     MenuOutcome::Delete => self.apply(Action::Recycle(paths), ctx),
                     MenuOutcome::AskClaude => self.apply(Action::AskClaude(paths), ctx),
                     MenuOutcome::Tags => self.apply(Action::TagPicker { paths, pos: None }, ctx),
+                    MenuOutcome::TreeMap => self.apply(Action::TreeMap(paths[0].clone()), ctx),
+                    MenuOutcome::Subtree => self.apply(Action::Subtree(paths[0].clone()), ctx),
+                    MenuOutcome::Analyze => self.apply(Action::Analyze(paths[0].clone()), ctx),
+                    MenuOutcome::Compress => self.apply(Action::Compress(paths), ctx),
                     MenuOutcome::Done(_) | MenuOutcome::Cancelled => {}
                     MenuOutcome::Unsupported => self.fallback = Some((paths, ctx.pointer_latest_pos().unwrap_or_default())),
                 }
@@ -640,7 +729,7 @@ impl App {
             }
             Action::Properties(paths) => {
                 if let Err(e) = shell::properties(self.hwnd, &paths) {
-                    // Elsewhere: sift's own info card.
+                    // Elsewhere: trees' own info card.
                     if let Some(p) = paths.first() {
                         self.apply(Action::Info(p.clone()), ctx);
                     } else {
@@ -653,6 +742,8 @@ impl App {
                     self.toast(format!("{e:#}"));
                 }
             }
+            Action::ShareLink(p) => self.copy_share_link(&p, ctx),
+            Action::SendTo { path, device } => self.send_to(&path, &device),
             Action::CopyPath(paths) => {
                 let text = paths.iter().map(|p| if cfg!(windows) { format!("\"{}\"", p.display()) } else { p.display().to_string() }).collect::<Vec<_>>().join("\n");
                 ctx.copy_text(text);
@@ -753,6 +844,22 @@ impl App {
                     self.toast(e);
                 }
             }
+            Action::TreeMap(p) => {
+                self.tm.open(p);
+                self.tab().view = TabView::TreeMap;
+            }
+            Action::Subtree(p) => {
+                let mut t = Tab::new(Location::Folder(p));
+                t.start_subtree(ctx);
+                self.tabs.push(t);
+                self.active = self.tabs.len() - 1;
+            }
+            Action::Compress(paths) => {
+                if !paths.is_empty() {
+                    self.estimate(&paths);
+                    self.est_window = Some(paths);
+                }
+            }
             Action::ShowFiles { title, paths } => {
                 let mut t = Tab::new(Location::Computer);
                 t.show_list(title, paths.iter().filter_map(|p| entries::Entry::from_path(p).ok()).collect());
@@ -815,6 +922,10 @@ impl App {
                 }
                 (Key::Slash, true, _, _) => {
                     self.help.keys = !self.help.keys;
+                    continue;
+                }
+                (Key::I, true, false, _) => {
+                    self.toggle_insights();
                     continue;
                 }
                 (Key::F1, _, _, _) => {
@@ -943,7 +1054,7 @@ impl App {
                 let bg = if active { th.bg } else if resp.hovered() { th.hover } else { Color32::TRANSPARENT };
                 ui.painter().rect_filled(rect, CornerRadius { nw: 8, ne: 8, sw: 0, se: 0 }, bg);
                 let ir = egui::Rect::from_min_size(rect.min + vec2(10.0, 8.0), vec2(14.0, 14.0));
-                if t.view == TabView::Space {
+                if t.view != TabView::Files {
                     icons::paint(ui.painter(), ir, Icon::Pie, th.accent);
                 } else {
                     icons::folder(ui.painter(), ir, th.folder);
@@ -1004,11 +1115,11 @@ impl App {
                 self.drives = shell::drives();
             }
             ui.add_space(8.0);
-            let right_w = 590.0;
+            let right_w = 620.0;
             let addr_w = (ui.available_width() - right_w).max(200.0);
             self.address_bar(ui, ctx, addr_w);
             ui.add_space(8.0);
-            self.search_box(ui, ctx, 210.0);
+            self.search_box(ui, ctx, 240.0);
             ui.add_space(6.0);
             let v = self.settings.view;
             if icons::button(ui, Icon::Grid, 30.0, v == ViewMode::Grid, true, "Thumbnails").clicked() {
@@ -1051,7 +1162,18 @@ impl App {
         });
     }
 
+    /// Folder insights on or off (they live in the right pane, so turning
+    /// them on shows the pane too).
+    pub fn toggle_insights(&mut self) {
+        self.settings.insights = !self.settings.insights;
+        if self.settings.insights {
+            self.settings.preview_pane = true;
+        }
+        self.save_soon();
+    }
+
     pub fn set_sort(&mut self, k: crate::entries::SortKey) {
+        self.settings.extra_sort = None;
         let s = &mut self.settings.sort;
         if s.key == k {
             s.descending = !s.descending;
@@ -1179,70 +1301,6 @@ impl App {
         if let Some(t) = pick {
             self.set_theme(t, ctx);
         }
-    }
-
-    fn search_box(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, width: f32) {
-        let th = self.theme;
-        let hint = format!("Search {}", truncate(&self.tab_ref().loc.title(), 18));
-        let hidden = self.settings.show_hidden;
-        let focus = std::mem::take(&mut self.focus_search);
-        let roots: Vec<PathBuf> = self.drives.iter().map(|d| d.mount.clone()).collect();
-        let now = self.now;
-        let tab = &mut self.tabs[self.active];
-        let lib = tab.search.as_ref().is_some_and(|s| s.library.is_some());
-        let pc = tab.loc == Location::Computer && !lib;
-        let mut text = tab.filter.clone();
-        let resp = ui.add_sized(vec2(width, 30.0), egui::TextEdit::singleline(&mut text).hint_text(hint).margin(egui::Margin { left: 10, right: 28, top: 6, bottom: 6 }));
-        icons::paint(ui.painter(), egui::Rect::from_center_size(resp.rect.right_center() - vec2(16.0, 0.0), vec2(14.0, 14.0)), Icon::Search, th.text_faint);
-        if focus {
-            resp.request_focus();
-        }
-        // On This PC, start listing every drive as soon as the box is used,
-        // so the first search is quick too.
-        if pc && (resp.gained_focus() || focus) {
-            crate::search::warm(&roots);
-        }
-        if resp.changed() {
-            tab.filter = text.clone();
-            if lib {
-                // A library filters what it found, like a folder.
-            } else if text.trim().is_empty() {
-                self.search_due = None;
-                if tab.search.is_some() {
-                    tab.reload(ctx);
-                }
-            } else if pc || tab.search.is_some() {
-                // This PC (and a search already showing) searches as you type.
-                self.search_due = Some(now + 0.18);
-                ctx.request_repaint_after(std::time::Duration::from_millis(200));
-            }
-            tab.refilter(hidden);
-        }
-        // Enter searches subfolders too.
-        if !lib && resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) && !text.trim().is_empty() {
-            self.search_due = None;
-            tab.start_search(text.trim().to_string(), ctx, &roots);
-        }
-        if resp.has_focus() && ui.input(|i| i.key_pressed(Key::Escape)) {
-            tab.filter.clear();
-            self.search_due = None;
-            if tab.search.is_some() && !lib {
-                tab.reload(ctx);
-            }
-            tab.refilter(hidden);
-        }
-        if let Some(t) = self.search_due {
-            if now >= t {
-                self.search_due = None;
-                let q = tab.filter.trim().to_string();
-                if !q.is_empty() {
-                    tab.start_search(q, ctx, &roots);
-                }
-            } else {
-                ctx.request_repaint_after(std::time::Duration::from_millis(30));
-            }
-        }
-        resp.on_hover_text(if pc { "Searches every drive as you type." } else { "Filters this folder as you type. Press Enter to search subfolders too." });
     }
 
     fn sidebar(&mut self, ui: &mut egui::Ui) {
@@ -1541,8 +1599,9 @@ impl App {
 
     fn status_bar(&mut self, ui: &mut egui::Ui) {
         let th = self.theme;
+        let mut copied = None;
         ui.horizontal(|ui| {
-            let t = self.tab_ref();
+            let t = &self.tabs[self.active];
             let n = t.visible.len();
             let sel = t.selected_entries();
             let mut parts = vec![format!("{n} item{}", if n == 1 { "" } else { "s" })];
@@ -1566,6 +1625,17 @@ impl App {
                 });
             }
             ui.label(RichText::new(parts.join("     ")).color(th.text_weak).small());
+            // A search's results, both ways (not for a plain listing).
+            if let Some(s) = t.search.as_ref().filter(|s| !s.listing && s.library.is_none()) {
+                if let Some(w) = crate::agentcopy::buttons(ui, th.text_faint) {
+                    let shown: Vec<&Entry> = t.visible.iter().filter_map(|&i| t.entries.get(i)).collect();
+                    let done = s.done.load(std::sync::atomic::Ordering::Relaxed);
+                    let scope = if self.sui.everywhere { None } else { s.origin.as_deref().or(t.loc.folder()) };
+                    let c = crate::agentcopy::search_results(&s.query, scope, &shown, shown.len(), done);
+                    copied = Some(crate::agentcopy::copy(ui.ctx(), &c, w));
+                }
+            }
+            sharing::share_status(ui, &th, &mut self.share, self.settings.share_on, &mut self.actions);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 App::update_status(th, ui, &ui.ctx().clone());
                 if let Some(dir) = t.loc.folder() {
@@ -1585,6 +1655,9 @@ impl App {
                 }
             });
         });
+        if let Some(msg) = copied {
+            self.toast(msg);
+        }
     }
 
     fn dialogs(&mut self, ctx: &egui::Context) {
@@ -1637,6 +1710,18 @@ impl App {
                     },
                 ),
                 Confirm::EmptyBin => ("Empty the Recycle Bin?".to_string(), "Everything in it will be deleted for good.".to_string()),
+                Confirm::Recycle(p, bytes) => (
+                    "Move to the Recycle Bin?".to_string(),
+                    format!(
+                        "{} ({}) will go to the Recycle Bin. You can undo this, or restore it from the bin.",
+                        if p.len() == 1 { format!("\"{}\"", p[0].file_name().map(|n| n.to_string_lossy()).unwrap_or_default()) } else { format!("{} items", p.len()) },
+                        human_size(*bytes)
+                    ),
+                ),
+            };
+            let (go_label, go_fill) = match c {
+                Confirm::Recycle(..) => ("Recycle", th.accent),
+                _ => ("Delete", th.danger),
             };
             modal(ctx, &th, "confirm", |ui| {
                 ui.heading(title);
@@ -1644,7 +1729,7 @@ impl App {
                 ui.label(body);
                 ui.add_space(10.0);
                 ui.horizontal(|ui| {
-                    if ui.add(egui::Button::new(RichText::new("Delete").color(Color32::WHITE)).fill(th.danger)).clicked() {
+                    if ui.add(egui::Button::new(RichText::new(go_label).color(Color32::WHITE)).fill(go_fill)).clicked() {
                         go = true;
                     }
                     if ui.button("Cancel").clicked() || ui.input(|i| i.key_pressed(Key::Escape)) {
@@ -1657,6 +1742,10 @@ impl App {
                     Some(Confirm::DeleteForever(p)) => {
                         self.hover_stop_if_in(&p);
                         self.jobs.push(fileops::start(OpKind::Delete, p, None));
+                    }
+                    Some(Confirm::Recycle(p, _)) => {
+                        self.tm.forget(&p, &mut self.space);
+                        self.apply(Action::Recycle(p), ctx);
                     }
                     Some(Confirm::EmptyBin) => match fileops::empty_recycle_bin() {
                         Ok(()) => {
@@ -1778,6 +1867,7 @@ impl eframe::App for App {
         }
         self.feedback.load();
         self.poll(ctx);
+        self.share_tick(ctx);
         self.players(frame);
         let th = self.theme;
 
@@ -1790,6 +1880,7 @@ impl eframe::App for App {
         egui::TopBottomPanel::top("toolbar").frame(egui::Frame::new().fill(th.bg).inner_margin(egui::Margin::symmetric(8, 7))).show(ctx, |ui| {
             self.toolbar(ui, ctx);
         });
+        self.egg_banner(ctx);
         egui::TopBottomPanel::bottom("status").frame(egui::Frame::new().fill(th.bg).inner_margin(egui::Margin::symmetric(12, 4)).stroke(Stroke::new(1.0_f32, th.line))).show(ctx, |ui| {
             self.status_bar(ui);
         });
@@ -1821,19 +1912,23 @@ impl eframe::App for App {
             p.stop();
         }
         egui::CentralPanel::default().frame(egui::Frame::new().fill(th.bg).inner_margin(egui::Margin { left: 10, right: 4, top: 4, bottom: 0 })).show(ctx, |ui| {
-            if files_view {
-                self.files_view(ui, ctx);
-            } else {
-                self.space_view(ui, ctx);
+            match self.tab_ref().view {
+                TabView::Files => self.files_view(ui, ctx),
+                TabView::Space => self.space_view(ui, ctx),
+                TabView::TreeMap => self.tree_map_view(ui, ctx),
             }
         });
+        self.folder_peek(ctx);
+        self.decks_window(ctx);
+        self.estimate_window(ctx);
         self.info_card(ctx);
         self.fallback_menu(ctx);
         self.tag_picker(ctx);
         self.dialogs(ctx);
         self.help_windows(ctx);
+        self.share_windows(ctx);
         let about = format!(
-            "sift {} on {} {}; video previews {}",
+            "trees {} on {} {}; video previews {}",
             env!("CARGO_PKG_VERSION"),
             std::env::consts::OS,
             std::env::consts::ARCH,
@@ -1866,6 +1961,7 @@ impl eframe::App for App {
         for a in std::mem::take(&mut self.actions) {
             self.apply(a, ctx);
         }
+        self.folders.end_frame();
         crate::surface::end_frame(frame.gl().map(|g| &**g));
     }
 
@@ -1873,7 +1969,8 @@ impl eframe::App for App {
         self.settings.tabs = self.tabs.iter().filter_map(|t| t.loc.folder().map(Path::to_path_buf)).collect();
         self.settings.save();
         self.feedback.save();
-        // A ready update installs now (a helper waits for sift to exit).
+        crate::share::shutdown();
+        // A ready update installs now (a helper waits for trees to exit).
         crate::update::on_exit(self.settings.auto_update);
         // Players' GL objects go with the context; drop mpv cleanly.
         if let Some(p) = &mut self.hover {

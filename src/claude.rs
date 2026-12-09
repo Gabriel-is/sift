@@ -96,10 +96,17 @@ fn run_in_terminal(cli: &Path, dir: &Path, prompt: &str) -> Result<()> {
     }
 }
 
-/// The command that adds sift's MCP server to Claude Code.
+/// The command that adds trees' MCP server to Claude Code.
 pub fn mcp_add_command() -> String {
-    let exe = std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_else(|_| "sift".into());
-    format!("claude mcp add sift -- \"{exe}\" --mcp")
+    let exe = std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_else(|_| "trees".into());
+    format!("claude mcp add trees -- \"{exe}\" --mcp")
+}
+
+/// The same server for any other MCP client (Claude Desktop's
+/// claude_desktop_config.json and most others read this shape).
+pub fn mcp_config_json() -> String {
+    let exe = std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_else(|_| "trees".into());
+    serde_json::to_string_pretty(&serde_json::json!({"mcpServers": {"trees": {"command": exe, "args": ["--mcp"]}}})).unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -108,15 +115,23 @@ mod tests {
 
     #[test]
     fn prompt_is_one_line_and_says_what_it_is() {
-        let d = std::env::temp_dir().join(format!("sift-ask-{}", std::process::id()));
+        let d = std::env::temp_dir().join(format!("trees-ask-{}", std::process::id()));
         std::fs::create_dir_all(&d).unwrap();
         // Windows forbids `"` in file names; there the prompt still has to survive quotes in the note.
         let f = d.join(if cfg!(windows) { "weird 'thing'.bin" } else { "weird \"thing\".bin" });
         std::fs::write(&f, vec![0u8; 3000]).unwrap();
-        let q = prompt(std::slice::from_ref(&f), Some("sift lists it as a \"likely\" duplicate."));
+        let q = prompt(std::slice::from_ref(&f), Some("trees lists it as a \"likely\" duplicate."));
         assert!(!q.contains('"') && !q.contains('\n'));
         assert!(q.contains("weird") && q.contains("duplicate") && q.contains("safe to delete"));
         assert!(web_url(&q).starts_with("https://claude.ai/new?q=I%27m%20looking"));
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn mcp_config_names_the_exe() {
+        let j: serde_json::Value = serde_json::from_str(&mcp_config_json()).unwrap();
+        assert_eq!(j["mcpServers"]["trees"]["args"][0], "--mcp");
+        assert!(!j["mcpServers"]["trees"]["command"].as_str().unwrap().is_empty());
+        assert!(mcp_add_command().ends_with("--mcp"));
     }
 }

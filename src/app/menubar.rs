@@ -4,7 +4,7 @@
 
 use super::*;
 
-const REPO: &str = "https://github.com/Gabriel-is/sift";
+const REPO: &str = "https://github.com/Gabriel-is/trees";
 
 /// Every shortcut, grouped, for the Help window (and kept next to the
 /// menu so the two don't drift).
@@ -38,6 +38,10 @@ pub const SHORTCUTS: &[(&str, &[(&str, &str)])] = &[
     ("Previews", &[
         ("Space", "Play / pause the preview pane"),
         ("M", "Sound on / off for hover previews"),
+    ]),
+    ("Folders", &[
+        ("Shift+wheel / Shift+click on a folder", "Flip through its faces"),
+        ("Ctrl+I", "Folder insights on / off"),
     ]),
     ("Help", &[
         ("Ctrl+/", "This list"),
@@ -171,6 +175,16 @@ impl App {
                     self.settings.preview_pane = pane;
                     self.save_soon();
                 }
+                let mut ins = self.settings.insights;
+                if ui.checkbox(&mut ins, "Folder insights (Ctrl+I)").on_hover_text("With nothing selected, the right pane shows what's in the folder you're in").changed() {
+                    self.toggle_insights();
+                }
+                if item(ui, true, "Folder faces…", "") {
+                    self.fui.decks_open = true;
+                }
+                ui.menu_button("Folder columns (details)", |ui| {
+                    self.extra_cols_menu(ui);
+                });
                 let mut hidden = self.settings.show_hidden;
                 if ui.checkbox(&mut hidden, "Hidden items").changed() {
                     self.settings.show_hidden = hidden;
@@ -217,10 +231,23 @@ impl App {
                 ui.separator();
                 ui.menu_button("Theme", |ui| {
                     egui::ScrollArea::vertical().max_height(ctx.screen_rect().height() - 120.0).show(ui, |ui| {
+                        let egg = crate::eggs::active();
                         for t in Theme::all() {
-                            if ui.selectable_label(t.name == th.name, t.name).clicked() {
+                            if ui.selectable_label(egg.is_none() && t.name == th.name, t.name).clicked() {
                                 self.set_theme(t, ctx);
                                 ui.close_menu();
+                            }
+                        }
+                        // Easter egg themes, once their secret has been typed into search.
+                        let found: Vec<crate::eggs::Egg> = self.settings.eggs_found.iter().filter_map(|id| crate::eggs::Egg::from_id(id)).collect();
+                        if !found.is_empty() {
+                            ui.separator();
+                            ui.label(RichText::new("Found").color(th.text_faint).small());
+                            for e in found {
+                                if ui.selectable_label(egg == Some(e), e.label()).clicked() {
+                                    self.wear_egg(if egg == Some(e) { None } else { Some(e) }, ctx);
+                                    ui.close_menu();
+                                }
                             }
                         }
                     });
@@ -284,20 +311,26 @@ impl App {
                     }
                 }
                 ui.separator();
+                self.share_menu_items(ui);
+                ui.separator();
                 if item(ui, has_sel, "Ask Claude about the selection", "") {
                     let p = self.tab_ref().selected_paths();
                     self.actions.push(Action::AskClaude(p));
                 }
-                if item(ui, true, "Connect sift to Claude (MCP)…", "") {
+                if item(ui, true, "Connect trees to Claude (MCP)…", "") {
                     ctx_copy_mcp(ui.ctx());
-                    self.toast("Copied. Paste it in a terminal: Claude Code can then use sift's search and disk tools.");
+                    self.toast("Copied. Paste it in a terminal: Claude Code then gets trees' search and analyses (read-only).");
+                }
+                if item(ui, true, "Copy MCP config for other clients", "") {
+                    ui.ctx().copy_text(crate::claude::mcp_config_json());
+                    self.toast("Copied: paste it into Claude Desktop's or another MCP client's config.");
                 }
                 ui.separator();
                 if item(ui, true, &format!("Check for updates (this is {})", crate::update::current()), "") {
                     crate::update::start_check(self.settings.update_prerelease, self.settings.auto_update || crate::update::can_install(), true, ctx.clone());
                 }
                 let mut auto = self.settings.auto_update;
-                if ui.checkbox(&mut auto, "Install updates automatically").on_hover_text("Downloads new versions in the background and installs them when you close sift").changed() {
+                if ui.checkbox(&mut auto, "Install updates automatically").on_hover_text("Downloads new versions in the background and installs them when you close trees").changed() {
                     self.settings.auto_update = auto;
                     self.save_soon();
                 }
@@ -316,7 +349,7 @@ impl App {
                     self.feedback.open = true;
                 }
                 if item(ui, true, "Report a problem…", "") {
-                    let url = format!("{REPO}/issues/new?title=&body={}", crate::feedback::urlencode(&format!("sift {} on {}\n\n", crate::update::current(), std::env::consts::OS)));
+                    let url = format!("{REPO}/issues/new?title=&body={}", crate::feedback::urlencode(&format!("trees {} on {}\n\n", crate::update::current(), std::env::consts::OS)));
                     ctx.open_url(egui::OpenUrl::new_tab(url));
                 }
                 if item(ui, true, "What's new", "") {
@@ -331,12 +364,15 @@ impl App {
                     ui.label(RichText::new(truncate(e, 160)).color(th.text_faint).small());
                 }
                 ui.separator();
-                ui.label(RichText::new(format!("sift {}", crate::update::current())).color(th.text_weak));
+                ui.label(RichText::new(format!("trees {}", crate::update::current())).color(th.text_weak));
             });
         });
     }
 
     pub(super) fn set_theme(&mut self, t: Theme, ctx: &egui::Context) {
+        // Picking a normal theme takes an Easter egg theme off.
+        crate::eggs::set_active(None);
+        self.settings.egg.clear();
         self.settings.theme = t.name.to_string();
         self.settings.dark = t.dark;
         self.theme = t;
@@ -368,12 +404,12 @@ impl App {
         if self.help.credits {
             let mut open = true;
             egui::Window::new("Credits & licenses").open(&mut open).collapsible(false).default_width(440.0).show(ctx, |ui| {
-                ui.label(format!("sift {}, by Gabriel-is.", crate::update::current()));
+                ui.label(format!("trees {}, by Gabriel-is.", crate::update::current()));
                 ui.hyperlink(REPO);
                 ui.add_space(8.0);
                 ui.label("Built with egui/eframe (MIT/Apache-2.0), rayon, image, trash, notify, sysinfo and other Rust crates under MIT/Apache-2.0 licenses.");
                 ui.add_space(4.0);
-                ui.label("Video and audio previews use libmpv (LGPL-2.1+), loaded at run time from libmpv-2.dll next to sift.exe; its license ships beside it as libmpv-LICENSE.LGPL.txt. Replacing that DLL with your own build works.");
+                ui.label("Video and audio previews use libmpv (LGPL-2.1+), loaded at run time from libmpv-2.dll next to trees.exe; its license ships beside it as libmpv-LICENSE.LGPL.txt. Replacing that DLL with your own build works.");
                 ui.add_space(4.0);
                 ui.label("Themes include scrub's skins.");
             });

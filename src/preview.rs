@@ -318,7 +318,7 @@ mod tests {
     #[test]
     #[ignore]
     fn probe_reads_a_clip() {
-        let dir = std::env::temp_dir().join(format!("sift-probe-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("trees-probe-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let clip = dir.join("clip.mp4");
         let ok = std::process::Command::new("ffmpeg")

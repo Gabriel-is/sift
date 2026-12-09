@@ -1,11 +1,15 @@
-//! `sift --mcp`: an MCP server on stdin/stdout, so Claude (Claude Code,
-//! Claude Desktop) can use sift's fast search, folder listings and disk
-//! analysis as tools. Register it once:
+//! `trees --mcp`: an MCP server on stdin/stdout, so Claude (Claude Code,
+//! Claude Desktop) or any other MCP client can use trees' fast search,
+//! folder listings and the same analyses the app shows (folder summary,
+//! tree map, disk usage and cleanup ideas, compression estimate, tags and
+//! favourites) as tools. Register it once:
 //!
-//!   claude mcp add sift -- "C:\path\to\sift.exe" --mcp
+//!   claude mcp add trees -- "C:\path\to\trees.exe" --mcp
 //!
-//! Newline-delimited JSON-RPC 2.0, as MCP's stdio transport specifies. Only
-//! reads: no tool here moves, renames or deletes anything.
+//! Newline-delimited JSON-RPC 2.0, as MCP's stdio transport specifies.
+//! Analyses answer in `agentcopy`'s formats, the same as the app's "Copy
+//! for agents". Only reads: no tool here moves, renames, deletes, tags or
+//! compresses anything, and the label store is opened read-only.
 
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
@@ -15,10 +19,18 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
+use crate::agentcopy::AgentCopy;
 use crate::entries::{self, Entry, Kind};
+use crate::labels::Labels;
+use crate::query::Query;
 use crate::space::{scan, tips, view};
 
 const PROTOCOL: &str = "2025-06-18";
+
+const INSTRUCTIONS: &str = "trees is the user's file explorer. Its tools find files fast (search_files searches every drive, with filter tokens like type:video size:>1gb modified:<7d tag:name fav), list folders, and give the same analyses the app shows: folder_summary (size, types, activity, biggest items), tree_map (the size tree, a few levels deep), disk_usage (what's using space plus cleanup ideas), compression_estimate, and labels (the user's tags and favourites). Analysis tools answer with readable text followed by JSON in a stable envelope {kind, path, generated, trees_version, schema, data}; pass format \"text\" or \"json\" for just one. Every tool only reads: none moves, renames, deletes, tags or compresses anything.";
+
+/// Most labelled files listed by the labels tool.
+const LABEL_LIST: usize = 200;
 
 pub fn serve() {
     let stdin = std::io::stdin();
@@ -51,8 +63,8 @@ pub fn handle(msg: &Value) -> Option<Value> {
             Ok(json!({
                 "protocolVersion": asked,
                 "capabilities": {"tools": {}},
-                "serverInfo": {"name": "sift", "version": env!("CARGO_PKG_VERSION")},
-                "instructions": "sift is the user's file explorer. Use these tools to find files fast (search_files searches every drive), list folders, and see what's using disk space. They only read; they never change files."
+                "serverInfo": {"name": "trees", "version": env!("CARGO_PKG_VERSION")},
+                "instructions": INSTRUCTIONS
             }))
         }
         "ping" => Ok(json!({})),
@@ -73,17 +85,52 @@ pub fn handle(msg: &Value) -> Option<Value> {
     })
 }
 
+fn format_prop() -> Value {
+    json!({"type": "string", "enum": ["both", "text", "json"], "description": "both (default): readable text then the JSON envelope; or just one"})
+}
+
 fn tools() -> Value {
     json!([
         {
             "name": "search_files",
-            "description": "Find files and folders by name on every drive (or below one folder). Words must all appear in the name; * and ? are wildcards (*.mkv). Or pass kind to list every video/audio/image/document. Fast: names are kept in memory after the first walk.",
+            "description": "Find files and folders by name on every drive (or below one folder): the same search box as the app. Words must all appear in the name; * and ? are wildcards (*.mkv); \"quoted phrases\" and -word work. Filter tokens go in the query too: type:video|image|audio|doc|code|archive|app|folder, ext:mp4, size:>1gb / size:<10mb / size:1mb..5mb, modified:<7d (or changed:) / modified:2026 / modified:today, in:<folder name>, tag:<name>, person:<name>, fav (favourites). Or pass kind to list every video/audio/image/document. Fast: names are kept in memory after the first walk.",
             "inputSchema": {"type": "object", "properties": {
-                "query": {"type": "string", "description": "Words in the name, e.g. \"tax 2024\" or \"*.pdf\""},
+                "query": {"type": "string", "description": "Words and tokens, e.g. \"tax 2024\", \"*.pdf\" or \"type:video size:>1gb modified:<30d\""},
                 "kind": {"type": "string", "enum": ["video", "audio", "image", "document", "archive", "app", "code"], "description": "Instead of (or with) query: files of this kind"},
                 "folder": {"type": "string", "description": "Only below this folder (default: every drive)"},
                 "limit": {"type": "integer", "description": "Most results to return (default 100, max 2000)"},
-                "sort": {"type": "string", "enum": ["name", "size", "modified"], "description": "Default: size, biggest first"}
+                "sort": {"type": "string", "enum": ["name", "size", "modified"], "description": "Default: size, biggest first"},
+                "format": {"type": "string", "enum": ["text", "json"], "description": "text (default): one line per result; json: the search_results envelope"}
+            }}
+        },
+        {
+            "name": "folder_summary",
+            "description": "Sum up one folder like trees' insights panel: total size, files and folders, the mix of file types (by size and count), extensions, what kind of folder it is (git repo, photos, videos, code...), the newest change and files changed per month, and the biggest items inside. Uses the saved space scan's exact totals when one covers the folder; otherwise walks it (large trees are counted in part and marked partial).",
+            "inputSchema": {"type": "object", "properties": {
+                "path": {"type": "string", "description": "A folder"},
+                "format": format_prop()
+            }, "required": ["path"]}
+        },
+        {
+            "name": "tree_map",
+            "description": "A folder's size tree, as trees' tree map draws it: each level's biggest children with bytes, file counts and share of their parent, folders opened `depth` levels deep, the rest of each folder summed up as \"more\". Uses a saved scan that covers the folder when there is one; otherwise scans it (a whole drive takes ~10-60 s).",
+            "inputSchema": {"type": "object", "properties": {
+                "path": {"type": "string"},
+                "depth": {"type": "integer", "description": "Levels below the folder (default 2, max 6)"},
+                "top": {"type": "integer", "description": "Children listed per folder, biggest first (default 10, max 50)"},
+                "by": {"type": "string", "enum": ["size", "count"], "description": "Rank and share by bytes (default) or by file count"},
+                "rescan": {"type": "boolean", "description": "Ignore the saved scan"},
+                "format": format_prop()
+            }, "required": ["path"]}
+        },
+        {
+            "name": "labels",
+            "description": "The user's tags and favourites (the toBe label store shared with scrub), read-only. No arguments: every tag with how many items carry it, the favourites count, and named people. tag: the files and folders with that tag. favorites: true lists the favourites. path: the tags, favourite star and people of one file or folder.",
+            "inputSchema": {"type": "object", "properties": {
+                "tag": {"type": "string", "description": "A tag name (exact, or the start of one)"},
+                "favorites": {"type": "boolean"},
+                "path": {"type": "string", "description": "A file or folder"},
+                "format": format_prop()
             }}
         },
         {
@@ -101,11 +148,20 @@ fn tools() -> Value {
         },
         {
             "name": "disk_usage",
-            "description": "What's using space in a folder or drive: biggest subfolders, space by file type, largest files and cleanup ideas (duplicates, build junk, old downloads). Uses sift's saved scan when there is one; otherwise scans (a whole drive takes ~10-60 s).",
+            "description": "What's using space in a folder or drive, like trees' space screen: biggest subfolders, space by file type, largest files and cleanup ideas (build junk, caches, duplicates, old downloads, videos worth re-encoding). Uses trees' saved scan when there is one; otherwise scans (a whole drive takes ~10-60 s).",
             "inputSchema": {"type": "object", "properties": {
                 "path": {"type": "string", "description": "Folder or drive, e.g. C:\\\\ or C:\\\\Users\\\\me"},
-                "rescan": {"type": "boolean", "description": "Ignore the saved scan"}
+                "rescan": {"type": "boolean", "description": "Ignore the saved scan"},
+                "format": format_prop()
             }, "required": ["path"]}
+        },
+        {
+            "name": "compression_estimate",
+            "description": "Estimate how much a folder (or files) would shrink if compressed: samples a few files per type (already-compressed types like video, jpg and zip are skipped), compresses the samples in memory and extrapolates. Reads only; changes nothing.",
+            "inputSchema": {"type": "object", "properties": {
+                "paths": {"type": "array", "items": {"type": "string"}, "description": "Folders and/or files"},
+                "format": format_prop()
+            }, "required": ["paths"]}
         },
         {
             "name": "list_drives",
@@ -115,7 +171,149 @@ fn tools() -> Value {
     ])
 }
 
+/// Where the tools look things up (tests point it at temp files).
+pub struct Env {
+    pub labels_db: PathBuf,
+    /// Keep fresh scans for next time (off in tests: they'd land in the user's config folder).
+    pub save_scans: bool,
+}
+
+impl Default for Env {
+    fn default() -> Self {
+        Env { labels_db: crate::labels::db_path(), save_scans: true }
+    }
+}
+
 fn call(name: &str, a: &Value) -> Result<String, String> {
+    call_with(name, a, &Env::default())
+}
+
+/// An analysis in the format asked for (default both).
+fn respond(c: &AgentCopy, a: &Value) -> String {
+    match a.get("format").and_then(Value::as_str) {
+        Some("text") => c.text.clone(),
+        Some("json") => c.json_string(),
+        _ => c.both(),
+    }
+}
+
+/// The files each tag:, person: and fav token stands for, from the label
+/// store (read-only). None when the query names none.
+fn label_sets(q: &Query, env: &Env) -> Result<Option<Vec<crate::search::LabelSet>>, String> {
+    if !q.needs_labels() {
+        return Ok(None);
+    }
+    let db = Labels::open_read_only(&env.labels_db).map_err(|e| format!("Can't read the labels store: {e:#}"))?;
+    let set = |v: Vec<PathBuf>| -> crate::search::LabelSet { Arc::new(v.into_iter().collect()) };
+    let mut sets = Vec::new();
+    for t in &q.tags {
+        sets.push(set(db.as_ref().and_then(|d| d.find_tag(t).map(|tag| d.files_with_tag(tag.id))).unwrap_or_default()));
+    }
+    for p in &q.people {
+        let found = db.as_ref().and_then(|d| d.find_people(p).ok()).and_then(|v| v.into_iter().next());
+        sets.push(set(match (db.as_ref(), found) {
+            (Some(d), Some(person)) => d.files_with_person(person.id),
+            _ => Vec::new(),
+        }));
+    }
+    if q.fav {
+        sets.push(set(db.as_ref().map(Labels::favorite_files).unwrap_or_default()));
+    }
+    Ok(Some(sets))
+}
+
+/// The label store, read-only: tags, favourites, people.
+fn labels_report(a: &Value, env: &Env) -> Result<AgentCopy, String> {
+    use crate::agentcopy::{envelope, kind};
+    let db = Labels::open_read_only(&env.labels_db).map_err(|e| format!("Can't read the labels store: {e:#}"))?;
+    let Some(db) = db else {
+        return Ok(AgentCopy { text: "## Labels\n- No labels yet: nothing has been tagged or starred in trees or scrub.\n".into(), json: envelope(kind::LABELS, None, json!({"tags": [], "favorites": 0, "people": []})) });
+    };
+    let list = |title: String, files: Vec<PathBuf>, what: Value| -> AgentCopy {
+        let mut t = format!("## {title}\n- {} item{}\n", files.len(), if files.len() == 1 { "" } else { "s" });
+        for f in files.iter().take(LABEL_LIST) {
+            t.push_str(&format!("- {}{}\n", f.display(), if f.is_dir() { "/" } else { "" }));
+        }
+        if files.len() > LABEL_LIST {
+            t.push_str(&format!("- … {} more\n", files.len() - LABEL_LIST));
+        }
+        let mut data = what;
+        data["count"] = json!(files.len());
+        data["items"] = json!(files.iter().take(LABEL_LIST).map(|f| json!({"path": f.display().to_string(), "folder": f.is_dir()})).collect::<Vec<_>>());
+        AgentCopy { text: t, json: envelope(kind::LABELS, None, data) }
+    };
+    if let Some(tag) = a.get("tag").and_then(Value::as_str) {
+        let Some(found) = db.find_tag(tag) else {
+            let names: Vec<String> = db.tags().unwrap_or_default().into_iter().map(|t| t.name).collect();
+            return Err(format!("No tag called \"{tag}\". Tags: {}", if names.is_empty() { "(none yet)".into() } else { names.join(", ") }));
+        };
+        return Ok(list(format!("Tag: {}", found.name), db.files_with_tag(found.id), json!({"tag": found.name})));
+    }
+    if a.get("favorites").and_then(Value::as_bool) == Some(true) {
+        return Ok(list("Favourites".into(), db.favorite_files(), json!({"favorites": true})));
+    }
+    if let Some(p) = a.get("path").and_then(Value::as_str) {
+        let p = PathBuf::from(p);
+        if !p.exists() {
+            return Err(format!("{} doesn't exist.", p.display()));
+        }
+        let (tags, fav, people) = if p.is_dir() {
+            (db.path_tags_of(&p).unwrap_or_default(), false, Vec::new())
+        } else {
+            match db.hash_for(&p) {
+                Ok(h) => (db.tags_of(&h).unwrap_or_default(), db.is_favorite(&h).unwrap_or(false), db.people_in(&h).unwrap_or_default()),
+                Err(e) => return Err(format!("Can't read {}: {e:#}", p.display())),
+            }
+        };
+        let names: Vec<String> = tags.iter().map(|t| t.name.clone()).collect();
+        let mut t = format!("## Labels: {}\n", p.display());
+        t.push_str(&format!("- Tags: {}\n", if names.is_empty() { "none".into() } else { names.join(", ") }));
+        if !p.is_dir() {
+            t.push_str(&format!("- Favourite: {}\n", if fav { "yes" } else { "no" }));
+            if !people.is_empty() {
+                t.push_str(&format!("- People: {}\n", people.join(", ")));
+            }
+        }
+        return Ok(AgentCopy { text: t, json: envelope(kind::LABELS, Some(&p), json!({"tags": names, "favorite": fav, "people": people})) });
+    }
+    // Everything at a glance.
+    let tags = db.tag_counts().unwrap_or_default();
+    let favs = db.favorite_count().unwrap_or(0);
+    let people = db.people_counts().unwrap_or_default();
+    let mut t = "## Labels\n".to_string();
+    t.push_str(&format!("- {} favourite{}\n", favs, if favs == 1 { "" } else { "s" }));
+    t.push_str(&format!("- Tags: {}\n", if tags.is_empty() { "none yet".into() } else { tags.iter().map(|(t, n)| format!("{} ({n})", t.name)).collect::<Vec<_>>().join(", ") }));
+    if !people.is_empty() {
+        t.push_str(&format!("- People: {}\n", people.iter().map(|(_, n, c)| format!("{n} ({c})")).collect::<Vec<_>>().join(", ")));
+    }
+    let data = json!({
+        "favorites": favs,
+        "tags": tags.iter().map(|(t, n)| json!({"name": t.name, "items": n, "color": t.color})).collect::<Vec<_>>(),
+        "people": people.iter().map(|(_, n, c)| json!({"name": n, "files": c})).collect::<Vec<_>>(),
+    });
+    Ok(AgentCopy { text: t, json: envelope(kind::LABELS, None, data) })
+}
+
+/// A scan holding `p`: a saved one unless `rescan`, else a fresh scan (saved
+/// for next time). With the names from its root down to `p`.
+fn scan_for(p: &Path, rescan: bool, save: bool) -> Result<(scan::ScanResult, Vec<String>), String> {
+    if !p.is_dir() {
+        return Err(format!("{} isn't a folder.", p.display()));
+    }
+    if !rescan {
+        if let Some(found) = view::load_scan_covering(p) {
+            return Ok(found);
+        }
+    }
+    let job = scan::test_job(p.to_path_buf());
+    let r = scan::run(&job).ok_or("The scan didn't finish.")?;
+    if save {
+        let _ = view::save_scan(&r);
+    }
+    Ok((r, Vec::new()))
+}
+
+pub fn call_with(name: &str, a: &Value, env: &Env) -> Result<String, String> {
     let s = |k: &str| a.get(k).and_then(Value::as_str).map(str::to_string);
     match name {
         "search_files" => {
@@ -129,7 +327,13 @@ fn call(name: &str, a: &Value) -> Result<String, String> {
             let roots: Vec<PathBuf> = crate::shell::drives().into_iter().map(|d| d.mount).collect();
             let m = match kind {
                 Some(k) => crate::search::Matcher::of_kind(k),
-                None => crate::search::Matcher::new(&query),
+                None => {
+                    let q = Query::parse(&query, crate::folderinfo::now_secs());
+                    match label_sets(&q, env)? {
+                        Some(sets) => crate::search::Matcher::from_query(q).with_labels(sets),
+                        None => crate::search::Matcher::from_query(q),
+                    }
+                }
             };
             let (tx, rx) = std::sync::mpsc::channel();
             let p = crate::search::start_with(m, folder.clone(), &roots, tx, Arc::new(AtomicBool::new(false)), eframe::egui::Context::default());
@@ -147,6 +351,10 @@ fn call(name: &str, a: &Value) -> Result<String, String> {
                 _ => found.sort_by(|x, y| y.size.cmp(&x.size)),
             }
             let total = found.len();
+            if s("format").as_deref() == Some("json") {
+                let shown: Vec<&Entry> = found.iter().take(limit).collect();
+                return Ok(crate::agentcopy::search_results(&query, folder.as_deref(), &shown, total, !p.capped.load(Ordering::Relaxed)).json_string());
+            }
             let bytes: u64 = found.iter().map(|e| e.size).sum();
             let mut out = format!(
                 "{total} match{} ({}) in {:.1} s, {} items looked at{}.\n",
@@ -194,6 +402,19 @@ fn call(name: &str, a: &Value) -> Result<String, String> {
             }
             Ok(out)
         }
+        "compression_estimate" => {
+            let paths: Vec<PathBuf> = a.get("paths").and_then(Value::as_array).map(|v| v.iter().filter_map(Value::as_str).map(PathBuf::from).collect()).unwrap_or_default();
+            if paths.is_empty() {
+                return Err("paths is required".into());
+            }
+            let job = crate::compress::start(paths, || {});
+            let t0 = Instant::now();
+            while !job.is_done() && t0.elapsed() < Duration::from_secs(300) {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            let e = job.result().ok_or("The estimate didn't finish.")?;
+            Ok(respond(&crate::agentcopy::compression(&e), a))
+        }
         "disk_usage" => {
             let p = PathBuf::from(s("path").ok_or("path is required")?);
             let rescan = a.get("rescan").and_then(Value::as_bool).unwrap_or(false);
@@ -206,8 +427,32 @@ fn call(name: &str, a: &Value) -> Result<String, String> {
                     r
                 }
             };
-            Ok(usage_report(&r))
+            let tips = tips::plan(&r.analysis, None);
+            Ok(respond(&crate::agentcopy::disk_usage(&r, &tips), a))
         }
+        "folder_summary" => {
+            let p = PathBuf::from(s("path").ok_or("path is required")?);
+            if !p.is_dir() {
+                return Err(format!("{} isn't a folder.", p.display()));
+            }
+            let mut sum = crate::folderinfo::summarize(&p, &AtomicBool::new(false), 400_000, 20_000).ok_or_else(|| format!("Can't read {}.", p.display()))?;
+            if let Some((r, names)) = view::load_scan_covering(&p) {
+                if let Some(n) = r.tree.at(&names) {
+                    crate::folderinfo::merge_scan(&mut sum, &crate::folderinfo::ScanFacts::from_node(&p, n));
+                }
+            }
+            Ok(respond(&crate::agentcopy::folder_summary(&p, &sum), a))
+        }
+        "tree_map" => {
+            let p = PathBuf::from(s("path").ok_or("path is required")?);
+            let depth = a.get("depth").and_then(Value::as_u64).unwrap_or(2).clamp(1, 6) as usize;
+            let top = a.get("top").and_then(Value::as_u64).unwrap_or(10).clamp(1, 50) as usize;
+            let by_count = s("by").as_deref() == Some("count");
+            let (r, names) = scan_for(&p, a.get("rescan").and_then(Value::as_bool).unwrap_or(false), env.save_scans)?;
+            let node = r.tree.at(&names).ok_or("That folder isn't in the scan.")?;
+            Ok(respond(&crate::agentcopy::tree_map(&p, node, depth, top, by_count), a))
+        }
+        "labels" => Ok(respond(&labels_report(a, env)?, a)),
         "list_drives" => {
             let mut out = String::new();
             for d in crate::shell::drives() {
@@ -259,51 +504,6 @@ fn dir_size(p: &Path) -> (u64, u64) {
     (bytes, files)
 }
 
-fn usage_report(r: &scan::ScanResult) -> String {
-    let hs = entries::human_size;
-    let t = &r.tree;
-    let mut out = format!("{}: {} in {} files (scanned {}).\n", r.root.display(), hs(t.size), t.files, chrono_ago(r.started));
-    if let Some((cap, free)) = r.volume {
-        out.push_str(&format!("Drive: {} free of {}.\n", hs(free), hs(cap)));
-    }
-    out.push_str("\nBiggest inside:\n");
-    for c in t.children.iter().take(15) {
-        let pct = c.size as f64 * 100.0 / t.size.max(1) as f64;
-        out.push_str(&format!("{:>9}  {pct:>4.1}%  {}{}\n", hs(c.size), c.name, if c.is_dir { "/" } else { "" }));
-    }
-    let mut cats: Vec<_> = r.analysis.cats.iter().collect();
-    cats.sort_by(|a, b| b.1 .0.cmp(&a.1 .0));
-    out.push_str("\nBy type:\n");
-    for (id, (b, n)) in cats.iter().take(10) {
-        out.push_str(&format!("{:>9}  {id} ({n} files)\n", hs(*b)));
-    }
-    out.push_str("\nLargest files:\n");
-    for (b, p, _) in r.analysis.largest.iter().take(15) {
-        out.push_str(&format!("{:>9}  {}\n", hs(*b), p.display()));
-    }
-    let plan = tips::plan(&r.analysis, None);
-    if !plan.is_empty() {
-        out.push_str("\nCleanup ideas:\n");
-        for tip in &plan {
-            out.push_str(&format!("{:>9}  {}: {}\n", hs(tip.bytes), tip.title, tip.detail));
-            for (p, b, note) in tip.items.iter().take(6) {
-                out.push_str(&format!("           {}  {}{}\n", hs(*b), p.display(), if note.is_empty() { String::new() } else { format!("  ({note})") }));
-            }
-        }
-    }
-    out
-}
-
-fn chrono_ago(at: i64) -> String {
-    let d = crate::space::history::now() - at;
-    match d {
-        d if d < 120 => "just now".into(),
-        d if d < 7200 => format!("{} minutes ago", d / 60),
-        d if d < 172800 => format!("{} hours ago", d / 3600),
-        d => format!("{} days ago", d / 86400),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -312,7 +512,7 @@ mod tests {
     fn handshake_and_tool_list() {
         let r = handle(&json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-03-26"}})).unwrap();
         assert_eq!(r["result"]["protocolVersion"], "2025-03-26");
-        assert_eq!(r["result"]["serverInfo"]["name"], "sift");
+        assert_eq!(r["result"]["serverInfo"]["name"], "trees");
         assert!(handle(&json!({"jsonrpc": "2.0", "method": "notifications/initialized"})).is_none());
         let r = handle(&json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})).unwrap();
         let names: Vec<_> = r["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap().to_string()).collect();
@@ -323,7 +523,7 @@ mod tests {
 
     #[test]
     fn tools_answer() {
-        let d = std::env::temp_dir().join(format!("sift-mcp-{}", std::process::id()));
+        let d = std::env::temp_dir().join(format!("trees-mcp-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(d.join("sub")).unwrap();
         std::fs::write(d.join("sub/report 2024.pdf"), vec![0u8; 2048]).unwrap();
@@ -335,8 +535,128 @@ mod tests {
         assert!(text.starts_with("1 match"), "{text}");
         let r = call("file_info", json!({"path": d.join("sub")}));
         assert!(r["result"]["content"][0]["text"].as_str().unwrap().contains("1 files"));
+        let r = call("search_files", json!({"query": "type:doc size:>1kb", "folder": d}));
+        assert!(r["result"]["content"][0]["text"].as_str().unwrap().starts_with("1 match"));
+        let r = call("compression_estimate", json!({"paths": [d.join("sub")]}));
+        let text = r["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("could be saved") && text.contains("estimated_saved_bytes"), "{text}");
         let r = call("list_folder", json!({}));
         assert_eq!(r["result"]["isError"], true);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    fn temp(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("trees-mcp-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        // Long names: CI's temp folder is an 8.3 short path (RUNNER~1).
+        crate::labels::real_path(&d).unwrap_or(d)
+    }
+
+    /// The JSON envelope at the end of a "both" answer.
+    fn envelope_of(text: &str) -> Value {
+        let at = text.find("\n{").expect("json after the text");
+        serde_json::from_str(&text[at + 1..]).unwrap()
+    }
+
+    #[test]
+    fn new_tools_are_listed_and_read_only() {
+        let r = handle(&json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})).unwrap();
+        let tools = r["result"]["tools"].as_array().unwrap();
+        let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
+        for n in ["folder_summary", "tree_map", "labels", "compression_estimate", "search_files", "disk_usage"] {
+            assert!(names.contains(&n), "{n} missing");
+        }
+        // Nothing that sounds like it changes files.
+        for n in &names {
+            assert!(!["delete", "move", "rename", "write", "tag_", "compress_"].iter().any(|bad| n.contains(bad)), "{n}");
+        }
+        let r = handle(&json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})).unwrap();
+        assert!(r["result"]["instructions"].as_str().unwrap().contains("only reads"));
+    }
+
+    #[test]
+    fn folder_summary_and_tree_map() {
+        let d = temp("analysis");
+        std::fs::create_dir_all(d.join("a/b")).unwrap();
+        std::fs::write(d.join("a/b/movie.mkv"), vec![1u8; 9000]).unwrap();
+        std::fs::write(d.join("a/notes.txt"), vec![b'x'; 3000]).unwrap();
+        std::fs::write(d.join("top.log"), vec![b'l'; 1000]).unwrap();
+        let call = |name: &str, args: Value| handle(&json!({"jsonrpc": "2.0", "id": 9, "method": "tools/call", "params": {"name": name, "arguments": args}})).unwrap();
+
+        let r = call("folder_summary", json!({"path": d}));
+        let text = r["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(text.starts_with("## Folder: "), "{text}");
+        let j = envelope_of(text);
+        assert_eq!(j["kind"], "folder_summary");
+        assert_eq!(j["data"]["files"], 3);
+        assert_eq!(j["data"]["bytes"], 13000);
+        // Just the JSON.
+        let r = call("folder_summary", json!({"path": d, "format": "json"}));
+        let j: Value = serde_json::from_str(r["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(j["trees_version"], env!("CARGO_PKG_VERSION"));
+
+        // Tree maps scan the folder; nothing is saved to the user's config.
+        let env = Env { labels_db: d.join("no-labels.db"), save_scans: false };
+        let out = call_with("tree_map", &json!({"path": d, "depth": 1, "format": "json", "rescan": true}), &env).unwrap();
+        let j: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(j["kind"], "tree_map");
+        let tree = &j["data"]["tree"];
+        // Scans count space used on disk: exact on Windows, whole blocks elsewhere.
+        #[cfg(windows)]
+        assert_eq!(tree["bytes"], 13000);
+        #[cfg(not(windows))]
+        assert!(tree["bytes"].as_u64().unwrap() >= 13000, "{tree}");
+        assert_eq!(tree["children"][0]["name"], "a", "{tree}");
+        assert!(tree["children"][0].get("children").is_none(), "depth 1 stops there");
+        let text = call_with("tree_map", &json!({"path": d, "depth": 3, "format": "text", "rescan": true}), &env).unwrap();
+        assert!(text.contains("    - movie.mkv"), "{text}");
+        assert!(call_with("tree_map", &json!({"path": d.join("top.log")}), &env).is_err());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn labels_tool_and_tag_search() {
+        let d = temp("labels");
+        let files = d.join("files");
+        std::fs::create_dir_all(files.join("trip")).unwrap();
+        std::fs::write(files.join("trip/beach.jpg"), b"sand").unwrap();
+        std::fs::write(files.join("other.jpg"), b"rain").unwrap();
+        let db_path = d.join("labels.db");
+        {
+            let db = Labels::open_at(&db_path).unwrap();
+            let t = db.ensure_tag("Holiday").unwrap();
+            db.set_path_tag(&files.join("trip"), t, true).unwrap();
+            let h = db.hash_for(&files.join("other.jpg")).unwrap();
+            db.set_favorite(&h, true).unwrap();
+        }
+        let env = Env { labels_db: db_path.clone(), save_scans: false };
+        let out = call_with("labels", &json!({}), &env).unwrap();
+        assert!(out.contains("Holiday (1)") && out.contains("1 favourite"), "{out}");
+        let out = call_with("labels", &json!({"tag": "holi", "format": "json"}), &env).unwrap();
+        let j: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(j["kind"], "labels");
+        assert_eq!(j["data"]["count"], 1);
+        assert!(call_with("labels", &json!({"tag": "nope"}), &env).unwrap_err().contains("Holiday"));
+        let out = call_with("labels", &json!({"favorites": true, "format": "text"}), &env).unwrap();
+        assert!(out.contains("other.jpg"), "{out}");
+        let out = call_with("labels", &json!({"path": files.join("other.jpg"), "format": "json"}), &env).unwrap();
+        assert_eq!(serde_json::from_str::<Value>(&out).unwrap()["data"]["favorite"], true);
+        // The store isn't touched: no writes means no .changed stamp moves.
+        let stamp = std::fs::metadata(d.join("labels.db.changed")).and_then(|m| m.modified()).ok();
+        // Search with label tokens, below the folder.
+        let out = call_with("search_files", &json!({"query": "tag:holiday type:image", "folder": files}), &env).unwrap();
+        assert!(out.starts_with("1 match") && out.contains("beach.jpg"), "{out}");
+        let out = call_with("search_files", &json!({"query": "fav", "folder": files, "format": "json"}), &env).unwrap();
+        let j: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(j["kind"], "search_results");
+        assert_eq!(j["data"]["total"], 1);
+        assert!(j["data"]["results"][0]["path"].as_str().unwrap().ends_with("other.jpg"));
+        assert_eq!(std::fs::metadata(d.join("labels.db.changed")).and_then(|m| m.modified()).ok(), stamp);
+        // No store at all: an empty answer, and nothing gets created.
+        let none = Env { labels_db: d.join("missing/labels.db"), save_scans: false };
+        assert!(call_with("labels", &json!({}), &none).unwrap().contains("No labels yet"));
+        assert!(!d.join("missing").exists());
         let _ = std::fs::remove_dir_all(&d);
     }
 }

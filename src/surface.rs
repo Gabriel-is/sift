@@ -123,7 +123,7 @@ pub fn end_frame(gl: Option<&glow::Context>) {
 /// timing and a high-resolution waitable timer. A free-running timer at
 /// "about" the refresh rate drifts against the display: every so often two
 /// frames land in one refresh and none in the next, which shows as a stutter.
-/// (DwmFlush waits two refreshes too often.) SIFT_NO_PACE=1: uncapped.
+/// (DwmFlush waits two refreshes too often.) TREES_NO_PACE=1: uncapped.
 pub fn pace() {
     #[cfg(windows)]
     {
@@ -131,7 +131,7 @@ pub fn pace() {
         use windows::Win32::Graphics::Dwm::{DwmGetCompositionTimingInfo, DWM_TIMING_INFO};
         use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if !*ON.get_or_init(|| std::env::var_os("SIFT_VSYNC").is_none() && std::env::var_os("SIFT_NO_PACE").is_none()) {
+        if !*ON.get_or_init(|| std::env::var_os("TREES_VSYNC").is_none() && std::env::var_os("TREES_NO_PACE").is_none()) {
             return;
         }
         thread_local! {

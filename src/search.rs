@@ -21,6 +21,7 @@ use eframe::egui;
 use rayon::prelude::*;
 
 use crate::entries::{self, Entry};
+use crate::query::{self, Query};
 
 /// More than this many results stops the search (the list stays usable).
 pub const MAX_RESULTS: usize = 50_000;
@@ -205,40 +206,84 @@ fn folder_walk(dir: &Path) -> Arc<Walk> {
     w
 }
 
-/// A search typed by the user, ready to test names against: words lowered
-/// once. Or a library: every file of one kind (all videos...).
+/// Files carrying a tag, a person or a star, looked up by the app before the
+/// search starts. A folder in the set covers everything below it (folders
+/// are tagged by path).
+pub type LabelSet = Arc<std::collections::HashSet<PathBuf>>;
+
+/// A search typed by the user, ready to test items against (see
+/// `query.rs` for the filter tokens). Or a library: every file of one kind
+/// (all videos...). Or every file below a folder (the whole subtree).
 pub struct Matcher {
-    words: Vec<(String, bool)>,
+    q: Query,
     kind: Option<entries::Kind>,
+    all_files: bool,
+    /// Every set must hold the file (or a folder above it).
+    labels: Vec<LabelSet>,
 }
 
 impl Matcher {
     pub fn new(query: &str) -> Matcher {
-        Matcher { words: query.split_whitespace().map(|w| { let w = w.to_lowercase(); let wild = w.contains('*') || w.contains('?'); (w, wild) }).collect(), kind: None }
+        Matcher::from_query(Query::parse(query, crate::folderinfo::now_secs()))
+    }
+
+    pub fn from_query(q: Query) -> Matcher {
+        Matcher { q, kind: None, all_files: false, labels: Vec::new() }
     }
 
     pub fn of_kind(kind: entries::Kind) -> Matcher {
-        Matcher { words: Vec::new(), kind: Some(kind) }
+        Matcher { kind: Some(kind), ..Matcher::from_query(Query::default()) }
     }
 
+    /// Every file (not folders): "Open whole subtree".
+    pub fn all_files() -> Matcher {
+        Matcher { all_files: true, ..Matcher::from_query(Query::default()) }
+    }
+
+    /// Only files in all of these sets (tags, people, favourites).
+    pub fn with_labels(mut self, sets: Vec<LabelSet>) -> Matcher {
+        self.labels = sets;
+        self
+    }
+
+    pub fn query(&self) -> &Query {
+        &self.q
+    }
+
+    /// The name alone (no folder, size or date): for quick checks.
     pub fn matches(&self, name: &str) -> bool {
+        if self.all_files {
+            return true;
+        }
         if let Some(k) = self.kind {
             return entries::kind_of(&entries::ext_of(name), false) == k;
         }
-        if self.words.is_empty() {
+        !self.q.is_empty() && self.q.matches_name(name, false)
+    }
+
+    /// One walked item in `dir`; `rel` is `dir` below where the search started.
+    fn accepts(&self, dir: &Path, rel: &Path, it: &Item) -> bool {
+        if self.all_files {
+            return !it.is_dir;
+        }
+        if let Some(k) = self.kind {
+            return !it.is_dir && entries::kind_of(&entries::ext_of(&it.name), false) == k;
+        }
+        if self.q.is_empty() {
             return false;
         }
-        let lower;
-        let name = if name.bytes().any(|b| b.is_ascii_uppercase() || b >= 0x80) {
-            lower = name.to_lowercase();
-            lower.as_str()
-        } else {
-            name
-        };
-        self.words.iter().all(|(w, wild)| if *wild { entries::wildcard(name, w) } else { name.contains(w.as_str()) })
+        let modified = it.modified.and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs() as i64);
+        let facts = query::Facts { name: &it.name, rel_dir: rel, size: it.size, modified, is_dir: it.is_dir };
+        if !self.q.matches(&facts) {
+            return false;
+        }
+        if self.labels.is_empty() {
+            return true;
+        }
+        let full = dir.join(&*it.name);
+        self.labels.iter().all(|set| full.ancestors().any(|a| set.contains(a)))
     }
 }
-
 /// What a running search reports back to its tab.
 pub struct Progress {
     pub scanned: Arc<AtomicU64>,
@@ -279,7 +324,12 @@ pub fn start_with(m: Matcher, scope: Option<PathBuf>, roots: &[PathBuf], tx: Sen
                 .par_iter()
                 .filter(|c| scope.as_ref().is_none_or(|s| c.dir.starts_with(s)))
                 .flat_map_iter(|c| {
-                    c.items.iter().filter(|it| !it.is_dir && m.kind.is_some() || m.kind.is_none()).filter(|it| m.matches(&it.name)).map(|it| to_entry(&c.dir, it))
+                    let rel = match &scope {
+                        Some(s) => c.dir.strip_prefix(s).unwrap_or(&c.dir),
+                        None => c.dir.as_path(),
+                    };
+                    let m = &m;
+                    c.items.iter().filter(move |it| m.accepts(&c.dir, rel, it)).map(|it| to_entry(&c.dir, it))
                 })
                 .collect();
             if !batch.is_empty() {
@@ -362,7 +412,7 @@ mod tests {
 
     #[test]
     fn finds_files_deep_and_reuses_the_walk() {
-        let d = std::env::temp_dir().join(format!("sift-search-{}", std::process::id()));
+        let d = std::env::temp_dir().join(format!("trees-search-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(d.join("a/b/c")).unwrap();
         std::fs::write(d.join("a/b/c/Needle one.txt"), "x").unwrap();
@@ -378,6 +428,47 @@ mod tests {
         let (r, _) = collect(Some(d.join("a/b")), &[], "needle");
         assert_eq!(r.len(), 1);
         assert_eq!(r[0].path, d.join("a/b/c/Needle one.txt"));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    fn collect_with(m: Matcher, scope: Option<PathBuf>, roots: &[PathBuf]) -> Vec<String> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let p = start_with(m, scope, roots, tx, Arc::new(AtomicBool::new(false)), egui::Context::default());
+        let t = Instant::now();
+        while !p.done.load(Ordering::Acquire) && t.elapsed() < Duration::from_secs(20) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let mut v: Vec<String> = rx.try_iter().flatten().map(|e| e.name).collect();
+        v.sort();
+        v
+    }
+
+    #[test]
+    fn filter_tokens_subtree_and_labels() {
+        let d = std::env::temp_dir().join(format!("trees-search-tokens-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("Shows/Season 2")).unwrap();
+        std::fs::create_dir_all(d.join("Photos")).unwrap();
+        std::fs::write(d.join("Shows/Season 2/ep1.mkv"), vec![0u8; 3000]).unwrap();
+        std::fs::write(d.join("Shows/Season 2/ep1 sample.mkv"), vec![0u8; 10]).unwrap();
+        std::fs::write(d.join("Shows/notes.txt"), "x").unwrap();
+        std::fs::write(d.join("Photos/beach.jpg"), vec![0u8; 500]).unwrap();
+        std::fs::write(d.join("ep2.mkv"), vec![0u8; 2000]).unwrap();
+        let scope = Some(d.clone());
+        assert_eq!(collect_with(Matcher::new("type:video -sample"), scope.clone(), &[]), ["ep1.mkv", "ep2.mkv"]);
+        assert_eq!(collect_with(Matcher::new("size:>1kb"), scope.clone(), &[]), ["ep1.mkv", "ep2.mkv"]);
+        assert_eq!(collect_with(Matcher::new("in:season ext:mkv"), scope.clone(), &[]), ["ep1 sample.mkv", "ep1.mkv"]);
+        assert_eq!(collect_with(Matcher::new("\"ep1 sample\""), scope.clone(), &[]), ["ep1 sample.mkv"]);
+        // Folders match names too, unless a file-only filter is used.
+        assert_eq!(collect_with(Matcher::new("photos"), scope.clone(), &[]), ["Photos"]);
+        assert!(collect_with(Matcher::new("photos size:>0"), scope.clone(), &[]).is_empty());
+        // Every file below (the whole subtree), no folders.
+        assert_eq!(collect_with(Matcher::all_files(), scope.clone(), &[]).len(), 5);
+        // Tags: only files in the set, or below a tagged folder.
+        let set: LabelSet = Arc::new([d.join("Photos")].into_iter().collect());
+        assert_eq!(collect_with(Matcher::new("tag:trip").with_labels(vec![set]), scope.clone(), &[]), ["Photos", "beach.jpg"]);
+        let none: LabelSet = Arc::new(Default::default());
+        assert!(collect_with(Matcher::new("fav").with_labels(vec![none]), scope, &[]).is_empty());
         let _ = std::fs::remove_dir_all(&d);
     }
 }

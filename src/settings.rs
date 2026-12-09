@@ -1,7 +1,7 @@
-//! What sift remembers between runs, as JSON in the config folder
-//! (%APPDATA%\sift on Windows, ~/.config/sift on Linux).
+//! What trees remembers between runs, as JSON in the config folder
+//! (%APPDATA%\trees on Windows, ~/.config/trees on Linux).
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
@@ -36,14 +36,98 @@ pub struct Settings {
     pub pinned: Vec<PathBuf>,
     /// Named sets of folders that open together as tabs ("Work", "Videos").
     pub groups: Vec<Group>,
-    /// Download updates in the background and install them when sift closes.
+    /// Download updates in the background and install them when trees closes.
     pub auto_update: bool,
-    /// Offer pre-releases too (all sift releases are pre-releases for now).
+    /// Offer pre-releases too (all trees releases are pre-releases for now).
     pub update_prerelease: bool,
     pub recent: Vec<PathBuf>,
-    /// Folders open in tabs when sift closed.
+    /// Folders open in tabs when trees closed.
     pub tabs: Vec<PathBuf>,
     pub details_cols: [f32; 3],
+    /// Folder faces: which faces each kind of folder shows, and path rules.
+    pub face_decks: crate::faces::Decks,
+    /// Extra details columns about folders (header right-click toggles them).
+    pub details_extra: Vec<ExtraCol>,
+    /// Details view sorted by one of the extra columns (and descending?);
+    /// None = the regular sort.
+    pub extra_sort: Option<(ExtraCol, bool)>,
+    /// The live folder insights in the right pane when nothing is selected.
+    pub insights: bool,
+    /// Insights type ring by size (else by count).
+    pub insights_by_size: bool,
+    /// Tree map direction.
+    pub treemap_orient: Orient,
+    /// Tree map line style.
+    pub treemap_lines: Lines,
+    /// The Easter egg theme being worn (eggs.rs id; empty = none), and the
+    /// ones found so far (they show in View → Theme once found).
+    pub egg: String,
+    pub eggs_found: Vec<String>,
+    /// Tools → Share on home network (share/; off until turned on).
+    pub share_on: bool,
+    /// The home key every other trees and the phone need (made when sharing
+    /// is first turned on; the same key on each computer lets them send to
+    /// each other).
+    pub share_key: String,
+    /// This computer's name on the network; empty = the computer's name.
+    pub share_name: String,
+}
+
+/// Which way the tree map grows: left to right, top down, or whichever
+/// fits the window and the tree best.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum Orient {
+    #[default]
+    Auto,
+    Horizontal,
+    Vertical,
+}
+
+/// How the tree map draws its lines: one smooth curve per child, or a
+/// shared trunk with a tap into each child (corners rounded or sharp).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum Lines {
+    Curved,
+    #[default]
+    Rounded,
+    Straight,
+}
+
+/// Optional columns in the details view, worked out lazily per folder.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ExtraCol {
+    /// Folders show their total size in the Size column.
+    FolderSize,
+    Items,
+    Subfolders,
+    /// Newest change anywhere inside.
+    Newest,
+    TypeMix,
+}
+
+impl ExtraCol {
+    pub const ALL: [ExtraCol; 5] = [ExtraCol::FolderSize, ExtraCol::Items, ExtraCol::Subfolders, ExtraCol::Newest, ExtraCol::TypeMix];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ExtraCol::FolderSize => "Folder sizes",
+            ExtraCol::Items => "Items",
+            ExtraCol::Subfolders => "Subfolders",
+            ExtraCol::Newest => "Newest inside",
+            ExtraCol::TypeMix => "Type mix",
+        }
+    }
+
+    /// Column width; FolderSize has none (it fills the Size column).
+    pub fn width(self) -> f32 {
+        match self {
+            ExtraCol::FolderSize => 0.0,
+            ExtraCol::Items => 70.0,
+            ExtraCol::Subfolders => 86.0,
+            ExtraCol::Newest => 130.0,
+            ExtraCol::TypeMix => 110.0,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default, PartialEq)]
@@ -82,15 +166,48 @@ impl Default for Settings {
             recent: Vec::new(),
             tabs: Vec::new(),
             details_cols: [170.0, 150.0, 90.0],
+            face_decks: Default::default(),
+            details_extra: vec![ExtraCol::FolderSize],
+            extra_sort: None,
+            insights: true,
+            insights_by_size: true,
+            treemap_orient: Orient::Auto,
+            treemap_lines: Lines::Rounded,
+            egg: String::new(),
+            eggs_found: Vec::new(),
+            share_on: false,
+            share_key: String::new(),
+            share_name: String::new(),
         }
     }
 }
 
 pub fn config_dir() -> PathBuf {
-    if let Some(d) = std::env::var_os("SIFT_CONFIG_DIR") {
+    if let Some(d) = std::env::var_os("TREES_CONFIG_DIR") {
         return PathBuf::from(d);
     }
-    dirs::config_dir().unwrap_or_else(std::env::temp_dir).join("sift")
+    let base = dirs::config_dir().unwrap_or_else(std::env::temp_dir);
+    let dir = base.join("trees");
+    migrate_from_sift(&base.join("sift"), &dir);
+    dir
+}
+
+/// trees was called sift: the first run copies the old config folder
+/// (settings, scans, notes) into the new one. The old folder stays.
+fn migrate_from_sift(old: &Path, new: &Path) {
+    if new.exists() || !old.is_dir() {
+        return;
+    }
+    fn copy(from: &Path, to: &Path) -> std::io::Result<()> {
+        std::fs::create_dir_all(to)?;
+        for e in std::fs::read_dir(from)? {
+            let e = e?;
+            let t = to.join(e.file_name());
+            if e.file_type()?.is_dir() { copy(&e.path(), &t)?; } else { std::fs::copy(e.path(), t)?; }
+        }
+        Ok(())
+    }
+    let _ = copy(old, new);
 }
 
 impl Settings {
@@ -138,6 +255,27 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn old_settings_load_with_folder_feature_defaults() {
+        // A settings.json from before folder faces and insights.
+        let old = r#"{"dark": true, "theme": "", "view": "Details", "tile": 200.0, "pinned": ["/a"], "details_cols": [170.0, 150.0, 90.0]}"#;
+        let s: Settings = serde_json::from_str(old).unwrap();
+        assert_eq!(s.view, ViewMode::Details);
+        assert_eq!(s.tile, 200.0);
+        assert!(s.insights);
+        assert_eq!(s.details_extra, vec![ExtraCol::FolderSize]);
+        assert!(s.face_decks.rules.is_empty());
+        // And the new fields round-trip.
+        let mut s = Settings::default();
+        s.details_extra = vec![ExtraCol::Items, ExtraCol::TypeMix];
+        s.extra_sort = Some((ExtraCol::Items, true));
+        s.face_decks.set_rule("/v".into(), crate::faces::Reach::Down, vec![crate::faces::Face::Peek]);
+        let back: Settings = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
+        assert_eq!(back.details_extra, s.details_extra);
+        assert_eq!(back.extra_sort, s.extra_sort);
+        assert_eq!(back.face_decks, s.face_decks);
+    }
 
     #[test]
     fn unknown_and_missing_fields_fall_back() {

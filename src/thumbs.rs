@@ -64,7 +64,7 @@ impl Thumbs {
             let ctx = ctx.clone();
             let ff = ffmpeg.clone();
             std::thread::Builder::new()
-                .name(format!("sift-thumb-{i}"))
+                .name(format!("trees-thumb-{i}"))
                 .spawn(move || {
                     crate::shell::init_thread();
                     loop {

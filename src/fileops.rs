@@ -150,7 +150,7 @@ pub fn start(kind: OpKind, sources: Vec<PathBuf>, dest: Option<PathBuf>) -> Arc<
     let p = Progress::new(kind);
     let job = p.clone();
     std::thread::Builder::new()
-        .name("sift-fileop".into())
+        .name("trees-fileop".into())
         .spawn(move || {
             run(&job, kind, &sources, dest.as_deref());
             job.finished.store(true, Ordering::Release);
@@ -510,7 +510,7 @@ mod tests {
     use super::*;
 
     fn tmp(tag: &str) -> PathBuf {
-        let d = std::env::temp_dir().join(format!("sift-ops-{tag}-{}", std::process::id()));
+        let d = std::env::temp_dir().join(format!("trees-ops-{tag}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&d);
         fs::create_dir_all(&d).unwrap();
         d

@@ -114,19 +114,9 @@ impl LabelsUi {
     pub fn files_for(&self, q: &LabelQuery) -> Vec<PathBuf> {
         let Some(db) = &self.db else { return Vec::new() };
         match q {
-            LabelQuery::Tag(id, _) => {
-                let mut v = db.existing_files(&db.hashes_with_tag(*id).unwrap_or_default());
-                for p in db.paths_with_tag(*id).unwrap_or_default() {
-                    if let Some(r) = labels::real_path(Path::new(&p)) {
-                        if !v.contains(&r) {
-                            v.push(r);
-                        }
-                    }
-                }
-                v
-            }
-            LabelQuery::Person(id, _) => db.existing_files(&db.hashes_with_person(*id).unwrap_or_default()),
-            LabelQuery::Favorites => db.existing_files(&db.favorite_hashes().unwrap_or_default()),
+            LabelQuery::Tag(id, _) => db.files_with_tag(*id),
+            LabelQuery::Person(id, _) => db.files_with_person(*id),
+            LabelQuery::Favorites => db.favorite_files(),
         }
     }
 
@@ -134,7 +124,7 @@ impl LabelsUi {
     pub fn open_picker(&mut self, paths: &[PathBuf], pos: egui::Pos2) -> Result<(), String> {
         let Some(db) = &self.db else { return Err(self.error.clone().unwrap_or_else(|| "The shared labels store isn't open.".into())) };
         if db.read_only() {
-            return Err("A newer scrub changed the labels store's format; update sift to edit tags.".into());
+            return Err("A newer scrub changed the labels store's format; update trees to edit tags.".into());
         }
         let mut items = Vec::new();
         let mut have: HashMap<i64, usize> = HashMap::new();

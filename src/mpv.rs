@@ -6,11 +6,11 @@
 //! startup skips that, and if the DLL is missing we can show a readable error
 //! instead of Windows' "DLL not found" crash dialog.
 //!
-//! Adapted from scrub's `mpv.rs` (same author). sift only needs libmpv for
+//! Adapted from scrub's `mpv.rs` (same author). trees only needs libmpv for
 //! hover previews and the preview pane, so a missing DLL just turns those off.
-//! If scrub is installed, sift borrows its libmpv-2.dll.
+//! If scrub is installed, trees borrows its libmpv-2.dll.
 //!
-//! Only the ~15 functions sift needs are bound. Struct layouts and constants
+//! Only the ~15 functions trees needs are bound. Struct layouts and constants
 //! mirror `vendor/mpv/include/mpv/{client,render,render_gl}.h` (client API 2.x).
 
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
@@ -116,7 +116,7 @@ static API: OnceLock<Api> = OnceLock::new();
 
 fn candidates() -> Vec<PathBuf> {
     let mut v = Vec::new();
-    if let Some(p) = std::env::var_os("SIFT_LIBMPV") {
+    if let Some(p) = std::env::var_os("TREES_LIBMPV") {
         v.push(PathBuf::from(p));
     }
     let exe_dir = std::env::current_exe().ok().and_then(|e| e.parent().map(Path::to_path_buf));
@@ -164,11 +164,11 @@ fn api() -> Result<&'static Api> {
         "couldn't load libmpv.\nTried:\n  {}\n\n{}",
         tried.join("\n  "),
         if cfg!(windows) {
-            "Put libmpv-2.dll next to sift.exe (scripts/fetch-libmpv.ps1), install scrub, or set SIFT_LIBMPV."
+            "Put libmpv-2.dll next to trees.exe (scripts/fetch-libmpv.ps1), install scrub, or set TREES_LIBMPV."
         } else if cfg!(target_os = "macos") {
-            "Install mpv (brew install mpv) or set SIFT_LIBMPV."
+            "Install mpv (brew install mpv) or set TREES_LIBMPV."
         } else {
-            "Install libmpv (libmpv2 / mpv-libs) or set SIFT_LIBMPV."
+            "Install libmpv (libmpv2 / mpv-libs) or set TREES_LIBMPV."
         }
     )
 }
@@ -269,12 +269,12 @@ impl Mpv {
             bail!("mpv_create failed (out of memory?)");
         }
         let m = Self { api, handle };
-        // Diagnostics only: SIFT_MUTE=1, test runs make no sound.
-        if std::env::var_os("SIFT_MUTE").is_some() {
+        // Diagnostics only: TREES_MUTE=1, test runs make no sound.
+        if std::env::var_os("TREES_MUTE").is_some() {
             let _ = m.set_option("ao", "null");
         }
-        // Diagnostics only: SIFT_MPV_LOG=<file> keeps mpv's own log.
-        if let Some(f) = std::env::var_os("SIFT_MPV_LOG") {
+        // Diagnostics only: TREES_MPV_LOG=<file> keeps mpv's own log.
+        if let Some(f) = std::env::var_os("TREES_MPV_LOG") {
             static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
             let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let _ = m.set_option("log-file", &format!("{}.{n}", f.to_string_lossy()));

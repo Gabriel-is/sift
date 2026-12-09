@@ -1,7 +1,7 @@
 # Downloads libmpv for Windows into vendor\mpv: the mpv project's own LGPL
 # build, pinned by version and SHA-256 (same build scrub uses).
-# sift finds it there when run from the checkout; release zips ship it next
-# to sift.exe. Without it sift still works, just without video previews.
+# trees finds it there when run from the checkout; release zips ship it next
+# to trees.exe. Without it trees still works, just without video previews.
 #
 # Usage: scripts\fetch-libmpv.ps1 [-Dest <folder>]
 param([string]$Dest = "")
